@@ -6,7 +6,7 @@
 # name = "ForgeBase Integration"
 # description = "FDM-Überwachungsmonitor, Aufträge-Tab mit Popup, G-Code-Auftragszuordnung beim Slicen sowie getrenntes Login-/Einstellungsfenster für ForgeBase."
 # author = "redimmortal895"
-# version = "0.6.0"
+# version = "0.6.1"
 # ///
 
 from concurrent.futures import ThreadPoolExecutor
@@ -2105,6 +2105,24 @@ class ForgeBasePage(orca.pages.PagesPluginCapabilityBase):
         if hasattr(self, "_gcode_win"):
             self._gcode_win = None
 
+    def _try_open_pending_gcode_popup(self) -> bool:
+        """Open the G-Code assignment popup if a freshly sliced G-Code is waiting (UI-thread safe)."""
+        with _CAPTURED_GCODE_LOCK:
+            if not _CAPTURED_GCODE or _CAPTURED_GCODE.get("prompted"):
+                return False
+        cfg = self._read_cfg()
+        if not (cfg.get("server_url") and cfg.get("access_token")):
+            return False
+        try:
+            opened = bool(self.open_gcode_assign_window())
+        except Exception:
+            opened = False
+        if opened:
+            with _CAPTURED_GCODE_LOCK:
+                if _CAPTURED_GCODE:
+                    _CAPTURED_GCODE["prompted"] = True
+        return opened
+
     def on_lifecycle_event(self, event, ctx=None):
         """Automatically open the G-Code -> Order assignment popup after slicing/export finishes."""
         self._ensure_state()
@@ -2121,13 +2139,16 @@ class ForgeBasePage(orca.pages.PagesPluginCapabilityBase):
         )
         if event not in finish_events:
             return
-        with _CAPTURED_GCODE_LOCK:
-            if not _CAPTURED_GCODE or _CAPTURED_GCODE.get("prompted"):
+        call_after = getattr(getattr(orca, "host", None), "ui", None)
+        call_after_fn = getattr(call_after, "call_after", None) if call_after is not None else None
+        if callable(call_after_fn):
+            try:
+                call_after_fn(self._try_open_pending_gcode_popup)
                 return
-            _CAPTURED_GCODE["prompted"] = True
-        cfg = self._read_cfg()
-        if cfg.get("server_url") and cfg.get("access_token"):
-            self.open_gcode_assign_window()
+            except Exception:
+                pass
+        # Fallback: direkt versuchen; falls Worker-Thread blockiert, übernimmt der nächste UI-Poll-Tick
+        self._try_open_pending_gcode_popup()
 
     def _read_cfg(self) -> dict:
         cfg = dict(DEFAULT_CONFIG)
@@ -2479,6 +2500,7 @@ class ForgeBasePage(orca.pages.PagesPluginCapabilityBase):
             return
 
         if msg_type == "poll":
+            self._try_open_pending_gcode_popup()
             drained = None
             still_busy = False
             with self._orders_lock:
@@ -2681,6 +2703,7 @@ class ForgeBasePage(orca.pages.PagesPluginCapabilityBase):
         msg_type = data.get("type")
 
         if msg_type == "poll":
+            self._try_open_pending_gcode_popup()
             drained = None
             still_busy = False
             with self._settings_lock:
@@ -2776,6 +2799,7 @@ class ForgeBasePage(orca.pages.PagesPluginCapabilityBase):
         msg_type = data.get("type")
 
         if msg_type == "poll":
+            self._try_open_pending_gcode_popup()
             drained = None
             still_busy = False
             with self._state_lock:
@@ -3106,7 +3130,7 @@ if hasattr(orca, "slicing") and hasattr(orca.slicing, "SlicingPipelineCapability
             target_step = getattr(step_enum, "psGCodePostProcess", None) if step_enum is not None else None
             if target_step is not None and getattr(ctx, "step", None) != target_step:
                 return orca.ExecutionResult.success()
-            gcode_path = getattr(ctx, "gcode_path", None)
+            gcode_path = getattr(ctx, "gcode_path", None) or getattr(ctx, "gcom_path", None)
             if gcode_path:
                 store_captured_gcode(str(gcode_path))
             return orca.ExecutionResult.success()
