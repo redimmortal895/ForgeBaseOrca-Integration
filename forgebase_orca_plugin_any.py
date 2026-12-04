@@ -4,19 +4,21 @@
 #
 # [tool.orcaslicer.plugin]
 # name = "ForgeBase Integration"
-# description = "FDM-Überwachungsmonitor, Aufträge-Tab mit Popup sowie getrenntes Login-/Einstellungsfenster für ForgeBase."
+# description = "FDM-Überwachungsmonitor, Aufträge-Tab mit Popup, G-Code-Auftragszuordnung beim Slicen sowie getrenntes Login-/Einstellungsfenster für ForgeBase."
 # author = "redimmortal895"
-# version = "0.5.0"
+# version = "0.6.0"
 # ///
 
 from concurrent.futures import ThreadPoolExecutor
 from datetime import datetime
 import json
+import os
 import re
 import threading
 import urllib.error
 import urllib.parse
 import urllib.request
+import uuid
 import orca
 
 
@@ -117,6 +119,140 @@ def http_json_request(
         raise ForgeBaseApiError("Zeitüberschreitung beim Verbinden mit ForgeBase.") from exc
     except Exception as exc:
         raise ForgeBaseApiError(f"Verbindungsfehler: {exc}") from exc
+
+
+def http_multipart_upload(
+    url: str,
+    token: str,
+    file_bytes: bytes,
+    filename: str,
+    fields: dict | None = None,
+    timeout: float = 60.0,
+):
+    """Upload a file via multipart/form-data to ForgeBase using only Python stdlib."""
+    boundary = f"----ForgeBaseOrcaPlugin{uuid.uuid4().hex}"
+    parts: list[bytes] = []
+
+    for key, val in (fields or {}).items():
+        if val is None or val == "":
+            continue
+        parts.append(
+            f"--{boundary}\r\n"
+            f'Content-Disposition: form-data; name="{key}"\r\n\r\n'
+            f"{val}\r\n".encode("utf-8")
+        )
+
+    safe_name = str(filename or "druckjob.gcode").replace('"', "_")
+    parts.append(
+        f"--{boundary}\r\n"
+        f'Content-Disposition: form-data; name="file"; filename="{safe_name}"\r\n'
+        f"Content-Type: application/octet-stream\r\n\r\n".encode("utf-8")
+    )
+    parts.append(file_bytes)
+    parts.append(f"\r\n--{boundary}--\r\n".encode("utf-8"))
+    body = b"".join(parts)
+
+    headers = {
+        "Accept": "application/json",
+        "Content-Type": f"multipart/form-data; boundary={boundary}",
+        "Content-Length": str(len(body)),
+    }
+    if token:
+        headers["Authorization"] = f"Bearer {token}"
+
+    req = urllib.request.Request(url, data=body, headers=headers, method="POST")
+    try:
+        with urllib.request.urlopen(req, timeout=timeout) as resp:
+            raw = resp.read().decode("utf-8", "replace")
+            return json.loads(raw) if raw else {}
+    except urllib.error.HTTPError as exc:
+        detail = ""
+        try:
+            err_body = json.loads(exc.read().decode("utf-8", "replace"))
+            if isinstance(err_body, dict):
+                detail = str(err_body.get("detail") or err_body.get("message") or "")
+        except Exception:
+            detail = ""
+        raise ForgeBaseApiError(detail or f"HTTP {exc.code}", status_code=exc.code) from exc
+    except Exception as exc:
+        raise ForgeBaseApiError(f"Upload-Fehler: {exc}") from exc
+
+
+def parse_gcode_quick_meta(raw_bytes: bytes) -> dict:
+    """Extract print time, filament weight, printer model and layer height from G-code bytes."""
+    meta = {"print_time": "", "weight_g": "", "printer_model": "", "layer_height": ""}
+    if not raw_bytes:
+        return meta
+    head = raw_bytes[:65536]
+    tail = raw_bytes[-65536:] if len(raw_bytes) > 65536 else b""
+    text = (head + b"\n" + tail).decode("utf-8", errors="ignore")
+
+    m_time = re.search(
+        r";\s*estimated printing time(?:\s*\([^)]*\))?\s*=\s*([^\r\n]+)",
+        text,
+        re.IGNORECASE,
+    )
+    if m_time:
+        meta["print_time"] = m_time.group(1).strip()[:60]
+
+    m_w = re.search(
+        r";\s*total filament used\s*\[g\]\s*=\s*([0-9]+(?:[.,][0-9]+)?)",
+        text,
+        re.IGNORECASE,
+    )
+    if m_w:
+        meta["weight_g"] = m_w.group(1).replace(",", ".")
+    else:
+        m_wl = re.search(r";\s*filament used\s*\[g\]\s*=\s*([^\r\n]+)", text, re.IGNORECASE)
+        if m_wl:
+            vals = re.findall(r"[0-9]+(?:[.,][0-9]+)?", m_wl.group(1))
+            if vals:
+                try:
+                    meta["weight_g"] = f"{sum(float(v.replace(',', '.')) for v in vals):.1f}"
+                except ValueError:
+                    pass
+
+    m_p = re.search(r";\s*printer_model\s*=\s*([^\r\n]+)", text, re.IGNORECASE)
+    if m_p:
+        meta["printer_model"] = m_p.group(1).strip()[:100]
+
+    m_l = re.search(r";\s*layer_height\s*=\s*([0-9]+(?:[.,][0-9]+)?)", text, re.IGNORECASE)
+    if m_l:
+        meta["layer_height"] = m_l.group(1).replace(",", ".")
+
+    return meta
+
+
+_CAPTURED_GCODE_LOCK = threading.Lock()
+_CAPTURED_GCODE: dict | None = None
+
+
+def store_captured_gcode(gcode_path: str) -> bool:
+    """Read freshly sliced G-code from Orca's gcode_dir into memory for order assignment."""
+    global _CAPTURED_GCODE
+    if not gcode_path or not os.path.isfile(gcode_path):
+        return False
+    try:
+        with open(gcode_path, "rb") as fh:
+            raw_bytes = fh.read()
+        if not raw_bytes:
+            return False
+        filename = os.path.basename(gcode_path) or "druckjob.gcode"
+        if not filename.lower().endswith((".gcode", ".gco", ".bgcode", ".3mf")):
+            filename += ".gcode"
+        meta = parse_gcode_quick_meta(raw_bytes)
+        with _CAPTURED_GCODE_LOCK:
+            _CAPTURED_GCODE = {
+                "bytes": raw_bytes,
+                "filename": filename,
+                "size": len(raw_bytes),
+                "meta": meta,
+                "captured_at": datetime.now().strftime("%H:%M:%S"),
+                "prompted": False,
+            }
+        return True
+    except Exception:
+        return False
 
 
 def format_duration(seconds) -> str:
@@ -311,8 +447,17 @@ def build_device_card_view(
     for slot in device.get("loaded_materials") or []:
         if not isinstance(slot, dict):
             continue
-        mat_id = slot.get("material_id")
         head_idx = int(slot.get("head_index", 0) or 0) + 1
+        if slot.get("is_unmanaged") and slot.get("material_id") is None:
+            materials.append(
+                {
+                    "head": head_idx,
+                    "label": str(slot.get("custom_name") or "Nicht gepflegtes Material").strip(),
+                    "color_hex": str(slot.get("custom_color_hex") or "#64748b").strip(),
+                }
+            )
+            continue
+        mat_id = slot.get("material_id")
         mat_info = material_map.get(mat_id, {}) if mat_id is not None else {}
         mat_name = str(mat_info.get("name") or f"Material #{mat_id}").strip()
         brand = str(mat_info.get("brand") or "").strip()
@@ -324,6 +469,22 @@ def build_device_card_view(
                 "color_hex": str(mat_info.get("color_hex") or "").strip(),
             }
         )
+
+    matched_order = None
+    if status_key != "offline":
+        raw_mo = (
+            (print_job or {}).get("matched_order")
+            or (telemetry or {}).get("matched_order")
+            or device.get("current_job_order")
+        )
+        if isinstance(raw_mo, dict) and raw_mo.get("order_number"):
+            matched_order = {
+                "order_id": raw_mo.get("order_id"),
+                "order_number": str(raw_mo.get("order_number") or ""),
+                "order_title": str(raw_mo.get("order_title") or ""),
+                "position_index": raw_mo.get("position_index"),
+                "position_title": str(raw_mo.get("position_title") or ""),
+            }
 
     subtitle_parts = [p for p in (device.get("manufacturer"), device.get("model")) if p]
     return {
@@ -338,6 +499,7 @@ def build_device_card_view(
         "status_key": status_key,
         "status_label": status_label,
         "job_name": job_name,
+        "matched_order": matched_order,
         "progress_pct": progress_pct,
         "elapsed_label": elapsed_label,
         "remaining_label": remaining_label,
@@ -870,6 +1032,19 @@ __COMMON_CSS__
             topRow.appendChild(el("strong", "", `${d.progress_pct}%`));
           }
           jobBox.appendChild(topRow);
+          if (d.matched_order && d.matched_order.order_number) {
+            const moRow = el("div", "job-row");
+            const posTxt = d.matched_order.position_index
+              ? ` · Pos. ${String(d.matched_order.position_index).padStart(2, "0")}`
+              : "";
+            const badge = el("span", "mat-pill", `Auftrag ${d.matched_order.order_number}${posTxt}`);
+            badge.style.background = "rgba(37, 99, 235, 0.18)";
+            badge.style.borderColor = "rgba(59, 130, 246, 0.45)";
+            badge.style.color = "#60a5fa";
+            badge.style.fontWeight = "700";
+            moRow.appendChild(badge);
+            jobBox.appendChild(moRow);
+          }
           if (d.progress_pct !== null) {
             const track = el("div", "progress-track");
             const fill = el("div", "progress-fill");
@@ -1592,6 +1767,285 @@ _PAGE_INSTANCE = None
 _ORDERS_PAGE_INSTANCE = None
 
 
+GCODE_ASSIGN_WINDOW_HTML = """<!doctype html>
+<html lang="de">
+<head>
+<meta charset="utf-8" />
+<meta name="viewport" content="width=device-width, initial-scale=1" />
+<title>ForgeBase – G-Code einem Auftrag zuordnen</title>
+<style>
+  :root {
+    --bg: #0f172a;
+    --card: #1e293b;
+    --border: rgba(148, 163, 184, 0.25);
+    --text: #f8fafc;
+    --muted: #94a3b8;
+    --accent: #2563eb;
+    --accent-hover: #1d4ed8;
+    --ok: #34d399;
+    --err: #fb7185;
+  }
+  * { box-sizing: border-box; }
+  body {
+    margin: 0;
+    font-family: ui-sans-serif, system-ui, -apple-system, "Segoe UI", Roboto, sans-serif;
+    background: var(--bg);
+    color: var(--text);
+    display: flex;
+    flex-direction: column;
+    height: 100vh;
+    overflow: hidden;
+  }
+  header {
+    padding: 14px 16px;
+    background: var(--card);
+    border-bottom: 1px solid var(--border);
+  }
+  h1 { margin: 0; font-size: 14px; font-weight: 700; display: flex; align-items: center; gap: 8px; }
+  .meta { margin-top: 6px; font-size: 11px; color: var(--muted); display: flex; flex-wrap: wrap; gap: 6px; }
+  .pill {
+    display: inline-flex; align-items: center; gap: 4px;
+    padding: 2px 8px; border-radius: 999px;
+    background: rgba(59, 130, 246, 0.14); border: 1px solid rgba(59, 130, 246, 0.35);
+    color: #93c5fd; font-family: ui-monospace, monospace; font-size: 10px; font-weight: 700;
+  }
+  main {
+    flex: 1; overflow: hidden; display: flex; flex-direction: column;
+    padding: 12px 16px; gap: 10px;
+  }
+  input, select {
+    width: 100%; padding: 8px 10px; border-radius: 10px;
+    border: 1px solid var(--border); background: var(--card); color: var(--text);
+    font-size: 12px; outline: none;
+  }
+  input:focus, select:focus { border-color: #3b82f6; }
+  label { display: block; font-size: 11px; font-weight: 600; color: #cbd5e1; margin-bottom: 4px; }
+  .orders-list {
+    flex: 1; overflow-y: auto; border: 1px solid var(--border);
+    border-radius: 12px; background: var(--card); padding: 6px; display: flex; flex-direction: column; gap: 5px;
+  }
+  .order-item {
+    padding: 8px 10px; border-radius: 9px; border: 1px solid transparent;
+    cursor: pointer; transition: background .12s, border-color .12s;
+  }
+  .order-item:hover { background: rgba(148, 163, 184, 0.12); }
+  .order-item.selected { background: rgba(37, 99, 235, 0.22); border-color: rgba(59, 130, 246, 0.65); }
+  .order-top { display: flex; align-items: center; justify-content: space-between; gap: 8px; font-size: 12px; font-weight: 700; }
+  .order-sub { font-size: 11px; color: var(--muted); margin-top: 2px; }
+  .st-active { color: #60a5fa; font-size: 10px; font-weight: 700; }
+  .st-open { color: #94a3b8; font-size: 10px; font-weight: 700; }
+  .status-msg { font-size: 11px; min-height: 16px; color: var(--muted); }
+  .status-msg.ok { color: var(--ok); font-weight: 600; }
+  .status-msg.err { color: var(--err); font-weight: 600; }
+  footer {
+    padding: 12px 16px; background: var(--card); border-top: 1px solid var(--border);
+    display: flex; align-items: center; justify-content: space-between; gap: 10px;
+  }
+  button {
+    padding: 8px 14px; border-radius: 10px; border: 1px solid var(--border);
+    font-size: 12px; font-weight: 600; cursor: pointer;
+  }
+  .btn-skip { background: #334155; color: #f8fafc; }
+  .btn-skip:hover { background: #475569; }
+  .btn-send { background: var(--accent); border-color: var(--accent); color: #fff; }
+  .btn-send:hover { background: var(--accent-hover); }
+  .btn-send:disabled { opacity: 0.45; cursor: not-allowed; }
+</style>
+</head>
+<body>
+  <header>
+    <h1>⚡ ForgeBase · G-Code einem Auftrag zuordnen</h1>
+    <div id="fileMeta" class="meta">Lade G-Code-Infos…</div>
+  </header>
+  <main>
+    <div>
+      <input id="searchInput" type="text" placeholder="Auftrag suchen (Nummer, Titel, Kunde)…" />
+    </div>
+    <div id="ordersList" class="orders-list"></div>
+    <div>
+      <label for="posSelect">Position im Auftrag</label>
+      <select id="posSelect"></select>
+    </div>
+    <div>
+      <label for="noteInput">Notiz (optional)</label>
+      <input id="noteInput" type="text" placeholder="z. B. Platte 1, 0.2mm PLA Schwarz…" />
+    </div>
+    <div id="statusMsg" class="status-msg">Lade Aufträge aus ForgeBase…</div>
+  </main>
+  <footer>
+    <button id="skipBtn" type="button" class="btn-skip">Kein Auftrag (Überspringen)</button>
+    <button id="sendBtn" type="button" class="btn-send" disabled>An Auftrag senden</button>
+  </footer>
+
+<script>
+  let allOrders = [];
+  let selectedOrderId = null;
+  let busy = false;
+
+  const fileMetaEl = document.getElementById("fileMeta");
+  const searchInput = document.getElementById("searchInput");
+  const ordersListEl = document.getElementById("ordersList");
+  const posSelect = document.getElementById("posSelect");
+  const noteInput = document.getElementById("noteInput");
+  const statusMsg = document.getElementById("statusMsg");
+  const skipBtn = document.getElementById("skipBtn");
+  const sendBtn = document.getElementById("sendBtn");
+
+  function fmtSize(bytes) {
+    const b = Number(bytes || 0);
+    if (b < 1024) return b + " B";
+    if (b < 1024 * 1024) return (b / 1024).toFixed(1) + " KB";
+    return (b / (1024 * 1024)).toFixed(2) + " MB";
+  }
+
+  function renderPositions(order) {
+    posSelect.innerHTML = "";
+    const optNone = document.createElement("option");
+    optNone.value = "";
+    optNone.textContent = "— Ohne bestimmte Position —";
+    posSelect.appendChild(optNone);
+    if (!order || !Array.isArray(order.positions)) return;
+    order.positions.forEach((p, idx) => {
+      const opt = document.createElement("option");
+      opt.value = String(p.id || "");
+      const num = "Pos. " + String(idx + 1).padStart(2, "0");
+      const dev = p.device_name ? ` (${p.device_name})` : "";
+      opt.textContent = `${num} · ${p.title || "Position"}${dev}`;
+      posSelect.appendChild(opt);
+    });
+    if (order.positions.length === 1) {
+      posSelect.value = String(order.positions[0].id || "");
+    }
+  }
+
+  function renderOrders() {
+    const q = (searchInput.value || "").trim().toLowerCase();
+    ordersListEl.innerHTML = "";
+    const filtered = allOrders.filter((o) => {
+      if (!q) return true;
+      const hay = `${o.order_number || ""} ${o.title || ""} ${o.customer_name || ""}`.toLowerCase();
+      return hay.includes(q);
+    });
+    if (filtered.length === 0) {
+      const empty = document.createElement("div");
+      empty.style.padding = "16px";
+      empty.style.textAlign = "center";
+      empty.style.fontSize = "12px";
+      empty.style.color = "#94a3b8";
+      empty.textContent = allOrders.length === 0 ? "Keine aktiven/offenen Aufträge gefunden." : "Keine Treffer.";
+      ordersListEl.appendChild(empty);
+      selectedOrderId = null;
+      renderPositions(null);
+      sendBtn.disabled = true;
+      return;
+    }
+    if (!filtered.some((o) => o.id === selectedOrderId)) {
+      selectedOrderId = filtered[0].id;
+    }
+    filtered.forEach((o) => {
+      const div = document.createElement("div");
+      div.className = "order-item" + (o.id === selectedOrderId ? " selected" : "");
+      div.onclick = () => {
+        selectedOrderId = o.id;
+        renderOrders();
+      };
+      const top = document.createElement("div");
+      top.className = "order-top";
+      const left = document.createElement("span");
+      left.textContent = `${o.order_number || "#" + o.id} — ${o.title || "Ohne Titel"}`;
+      const st = document.createElement("span");
+      st.className = o.status === "active" ? "st-active" : "st-open";
+      st.textContent = o.status === "active" ? "● AKTIV" : "○ OFFEN";
+      top.appendChild(left);
+      top.appendChild(st);
+      div.appendChild(top);
+      const sub = document.createElement("div");
+      sub.className = "order-sub";
+      const posCount = Array.isArray(o.positions) ? o.positions.length : 0;
+      sub.textContent = [o.customer_name, `${posCount} Pos.`].filter(Boolean).join(" · ");
+      div.appendChild(sub);
+      ordersListEl.appendChild(div);
+    });
+    const current = filtered.find((o) => o.id === selectedOrderId) || null;
+    renderPositions(current);
+    sendBtn.disabled = busy || !current;
+  }
+
+  searchInput.addEventListener("input", renderOrders);
+  skipBtn.addEventListener("click", () => {
+    if (window.orca && typeof orca.close === "function") orca.close();
+  });
+  sendBtn.addEventListener("click", () => {
+    if (busy || !selectedOrderId) return;
+    busy = true;
+    sendBtn.disabled = true;
+    sendBtn.textContent = "Wird hochgeladen…";
+    statusMsg.className = "status-msg";
+    statusMsg.textContent = "Lade G-Code in ForgeBase hoch…";
+    orca.postMessage({
+      type: "upload_gcode",
+      order_id: selectedOrderId,
+      position_id: posSelect.value || "",
+      notes: (noteInput.value || "").trim()
+    });
+  });
+
+  if (window.orca && typeof orca.onMessage === "function") {
+    orca.onMessage((msg) => {
+      if (!msg || typeof msg !== "object") return;
+      if (msg.type === "gcode_state") {
+        busy = Boolean(msg.busy);
+        const f = msg.file || null;
+        fileMetaEl.innerHTML = "";
+        if (f) {
+          const addPill = (txt) => {
+            const s = document.createElement("span");
+            s.className = "pill";
+            s.textContent = txt;
+            fileMetaEl.appendChild(s);
+          };
+          addPill(f.filename || "druckjob.gcode");
+          addPill(fmtSize(f.size));
+          if (f.meta && f.meta.print_time) addPill("⏱ " + f.meta.print_time);
+          if (f.meta && f.meta.weight_g) addPill("⚖ " + f.meta.weight_g + " g");
+          if (f.meta && f.meta.printer_model) addPill(f.meta.printer_model);
+        } else {
+          fileMetaEl.textContent = "Kein geslicter G-Code im Zwischenspeicher. Bitte zuerst slicen.";
+        }
+        if (Array.isArray(msg.orders)) {
+          allOrders = msg.orders;
+          renderOrders();
+        }
+        if (msg.error) {
+          statusMsg.className = "status-msg err";
+          statusMsg.textContent = msg.error;
+          sendBtn.textContent = "An Auftrag senden";
+          sendBtn.disabled = !selectedOrderId || !f;
+        } else if (msg.notice) {
+          statusMsg.className = "status-msg ok";
+          statusMsg.textContent = msg.notice;
+          if (msg.done && window.orca && typeof orca.close === "function") {
+            setTimeout(() => orca.close(), 900);
+          }
+        } else if (!busy) {
+          statusMsg.className = "status-msg";
+          statusMsg.textContent = allOrders.length > 0
+            ? "Auftrag & Position wählen oder überspringen."
+            : "Keine offenen/aktiven Aufträge gefunden.";
+          sendBtn.textContent = "An Auftrag senden";
+          sendBtn.disabled = !selectedOrderId || !f;
+        }
+      }
+    });
+    setInterval(() => orca.postMessage({ type: "poll" }), 350);
+    orca.postMessage({ type: "ready" });
+  }
+</script>
+</body>
+</html>
+"""
+
+
 class ForgeBasePage(orca.pages.PagesPluginCapabilityBase):
     """Main-window 'ForgeBase' tab hosting the FDM monitor plus detached settings/orders windows."""
 
@@ -1631,6 +2085,10 @@ class ForgeBasePage(orca.pages.PagesPluginCapabilityBase):
             self._settings_lock = threading.Lock()
             self._settings_pending = []
             self._settings_busy = False
+            self._gcode_win = None
+            self._gcode_lock = threading.Lock()
+            self._gcode_pending = []
+            self._gcode_busy = False
 
     def on_load(self):
         self._ensure_state()
@@ -1644,6 +2102,32 @@ class ForgeBasePage(orca.pages.PagesPluginCapabilityBase):
             self._orders_win = None
         if hasattr(self, "_settings_win"):
             self._settings_win = None
+        if hasattr(self, "_gcode_win"):
+            self._gcode_win = None
+
+    def on_lifecycle_event(self, event, ctx=None):
+        """Automatically open the G-Code -> Order assignment popup after slicing/export finishes."""
+        self._ensure_state()
+        evt_enum = getattr(orca, "LifecycleEvent", None)
+        if evt_enum is None:
+            return
+        finish_events = tuple(
+            ev
+            for ev in (
+                getattr(evt_enum, "GCodeExportFinished", None),
+                getattr(evt_enum, "SlicingJobComplete", None),
+            )
+            if ev is not None
+        )
+        if event not in finish_events:
+            return
+        with _CAPTURED_GCODE_LOCK:
+            if not _CAPTURED_GCODE or _CAPTURED_GCODE.get("prompted"):
+                return
+            _CAPTURED_GCODE["prompted"] = True
+        cfg = self._read_cfg()
+        if cfg.get("server_url") and cfg.get("access_token"):
+            self.open_gcode_assign_window()
 
     def _read_cfg(self) -> dict:
         cfg = dict(DEFAULT_CONFIG)
@@ -2347,6 +2831,188 @@ class ForgeBasePage(orca.pages.PagesPluginCapabilityBase):
             )
 
 
+    def open_gcode_assign_window(self):
+        """Open the native Orca popup to assign the freshly sliced G-Code to a ForgeBase order."""
+        self._ensure_state()
+        old = getattr(self, "_gcode_win", None)
+        if old is not None:
+            try:
+                if old.is_open():
+                    old.close()
+            except Exception:
+                pass
+            self._gcode_win = None
+
+        create_win = getattr(orca.host.ui, "create_window", None)
+        if not callable(create_win):
+            return False
+
+        handle_box = [None]
+        handle_box[0] = create_win(
+            html=GCODE_ASSIGN_WINDOW_HTML,
+            title="ForgeBase – G-Code einem Auftrag zuordnen",
+            on_message=self.handle_gcode_assign_message,
+            on_close=lambda: self._on_gcode_close(handle_box[0]),
+        )
+        self._gcode_win = handle_box[0]
+        return True
+
+    def _on_gcode_close(self, handle):
+        if getattr(self, "_gcode_win", None) is handle:
+            self._gcode_win = None
+
+    def _push_gcode_state(self, payload: dict):
+        win = getattr(self, "_gcode_win", None)
+        if win is not None:
+            try:
+                if win.is_open():
+                    win.post(payload)
+            except Exception:
+                pass
+
+    def _get_captured_file_summary(self) -> dict | None:
+        with _CAPTURED_GCODE_LOCK:
+            if not _CAPTURED_GCODE:
+                return None
+            return {
+                "filename": _CAPTURED_GCODE["filename"],
+                "size": _CAPTURED_GCODE["size"],
+                "meta": dict(_CAPTURED_GCODE.get("meta") or {}),
+                "captured_at": _CAPTURED_GCODE.get("captured_at") or "",
+            }
+
+    def _worker_load_gcode_orders(self, cfg: dict):
+        try:
+            base = normalize_server_url(cfg.get("server_url") or "")
+            token = str(cfg.get("access_token") or "")
+            data = http_json_request(f"{base}/api/orders", token=token, timeout=8.0)
+            raw_orders = data.get("orders") if isinstance(data, dict) else (data if isinstance(data, list) else [])
+            filtered = [
+                o for o in (raw_orders or [])
+                if isinstance(o, dict) and str(o.get("status") or "open").lower() in ("active", "open")
+            ]
+            filtered.sort(key=lambda o: (0 if str(o.get("status") or "").lower() == "active" else 1, -(int(o.get("id") or 0))))
+            payload = {
+                "type": "gcode_state",
+                "file": self._get_captured_file_summary(),
+                "orders": filtered,
+                "busy": False,
+                "error": "",
+            }
+        except Exception as exc:
+            payload = {
+                "type": "gcode_state",
+                "file": self._get_captured_file_summary(),
+                "orders": [],
+                "busy": False,
+                "error": str(exc),
+            }
+        with self._gcode_lock:
+            self._gcode_pending.append(payload)
+            self._gcode_busy = False
+
+    def _worker_upload_gcode(self, cfg: dict, order_id: int, position_id: str, notes: str):
+        try:
+            with _CAPTURED_GCODE_LOCK:
+                cap = dict(_CAPTURED_GCODE) if _CAPTURED_GCODE else None
+            if not cap or not cap.get("bytes"):
+                raise ForgeBaseApiError("Kein geslicter G-Code im Zwischenspeicher vorhanden.")
+            base = normalize_server_url(cfg.get("server_url") or "")
+            token = str(cfg.get("access_token") or "")
+            res = http_multipart_upload(
+                f"{base}/api/orders/{int(order_id)}/files",
+                token=token,
+                file_bytes=cap["bytes"],
+                filename=cap["filename"],
+                fields={"position_id": position_id or "", "notes": notes or ""},
+                timeout=90.0,
+            )
+            order_num = ""
+            if isinstance(res, dict) and isinstance(res.get("order"), dict):
+                order_num = str(res["order"].get("order_number") or "")
+            payload = {
+                "type": "gcode_state",
+                "file": self._get_captured_file_summary(),
+                "busy": False,
+                "done": True,
+                "notice": f"✓ G-Code erfolgreich in Auftrag {order_num or ('#' + str(order_id))} (Fertigungsdaten) gespeichert!",
+                "error": "",
+            }
+        except Exception as exc:
+            payload = {
+                "type": "gcode_state",
+                "file": self._get_captured_file_summary(),
+                "busy": False,
+                "done": False,
+                "error": str(exc),
+            }
+        with self._gcode_lock:
+            self._gcode_pending.append(payload)
+            self._gcode_busy = False
+
+    def handle_gcode_assign_message(self, data):
+        self._ensure_state()
+        if not isinstance(data, dict):
+            return
+        msg_type = str(data.get("type") or "")
+        if msg_type == "poll":
+            with self._gcode_lock:
+                queued = list(self._gcode_pending)
+                self._gcode_pending.clear()
+            for p in queued:
+                self._push_gcode_state(p)
+            return
+
+        cfg = self._read_cfg()
+        if msg_type == "ready":
+            if not (cfg.get("server_url") and cfg.get("access_token")):
+                self._push_gcode_state(
+                    {
+                        "type": "gcode_state",
+                        "file": self._get_captured_file_summary(),
+                        "orders": [],
+                        "busy": False,
+                        "error": "Bitte zuerst in ForgeBase einloggen (⚙ Konfigurieren).",
+                    }
+                )
+                return
+            with self._gcode_lock:
+                if self._gcode_busy:
+                    return
+                self._gcode_busy = True
+            self._push_gcode_state(
+                {
+                    "type": "gcode_state",
+                    "file": self._get_captured_file_summary(),
+                    "orders": [],
+                    "busy": True,
+                    "error": "",
+                }
+            )
+            threading.Thread(
+                target=self._worker_load_gcode_orders,
+                args=(cfg,),
+                daemon=True,
+            ).start()
+            return
+
+        if msg_type == "upload_gcode":
+            order_id = data.get("order_id")
+            position_id = str(data.get("position_id") or "").strip()
+            notes = str(data.get("notes") or "").strip()
+            if not order_id:
+                return
+            with self._gcode_lock:
+                if self._gcode_busy:
+                    return
+                self._gcode_busy = True
+            threading.Thread(
+                target=self._worker_upload_gcode,
+                args=(cfg, int(order_id), position_id, notes),
+                daemon=True,
+            ).start()
+
+
 class ForgeBaseOrdersPage(orca.pages.PagesPluginCapabilityBase):
     """Main-window 'Aufträge' tab with 'Aufträge-Popup öffnen' button and live open 3D orders."""
 
@@ -2415,13 +3081,52 @@ class ForgeBaseStatusScript(orca.script.ScriptPluginCapabilityBase):
         )
 
 
+class ForgeBaseSendGCodeScript(orca.script.ScriptPluginCapabilityBase):
+    """Manually open the G-Code -> ForgeBase Order assignment popup for the last sliced file."""
+
+    def get_name(self):
+        return "ForgeBase G-Code an Auftrag senden"
+
+    def execute(self):
+        if _PAGE_INSTANCE is None:
+            return orca.ExecutionResult.success("Bitte Plugin unter Plugins einmal neu laden.")
+        _PAGE_INSTANCE.open_gcode_assign_window()
+        return orca.ExecutionResult.success("G-Code-Zuordnungsfenster geöffnet.")
+
+
+if hasattr(orca, "slicing") and hasattr(orca.slicing, "SlicingPipelineCapabilityBase"):
+    class ForgeBaseGCodeAssignCapability(orca.slicing.SlicingPipelineCapabilityBase):
+        """Capture freshly sliced G-code during psGCodePostProcess so it can be sent to a ForgeBase order."""
+
+        def get_name(self):
+            return "ForgeBase G-Code Erfassung"
+
+        def execute(self, ctx):
+            step_enum = getattr(orca.slicing, "Step", None)
+            target_step = getattr(step_enum, "psGCodePostProcess", None) if step_enum is not None else None
+            if target_step is not None and getattr(ctx, "step", None) != target_step:
+                return orca.ExecutionResult.success()
+            gcode_path = getattr(ctx, "gcode_path", None)
+            if gcode_path:
+                store_captured_gcode(str(gcode_path))
+            return orca.ExecutionResult.success()
+else:
+    ForgeBaseGCodeAssignCapability = None
+
+
 @orca.plugin
 class ForgeBasePlugin(orca.base):
     def register_capabilities(self):
         if hasattr(orca, "request_permissions"):
-            orca.request_permissions(threading=True)
+            try:
+                orca.request_permissions(threading=True, filesystem=["gcode_dir"])
+            except TypeError:
+                orca.request_permissions(threading=True)
         orca.register_capability(ForgeBasePage)
         orca.register_capability(ForgeBaseOrdersPage)
         orca.register_capability(ForgeBaseOrdersScript)
         orca.register_capability(ForgeBaseSettingsScript)
         orca.register_capability(ForgeBaseStatusScript)
+        orca.register_capability(ForgeBaseSendGCodeScript)
+        if ForgeBaseGCodeAssignCapability is not None:
+            orca.register_capability(ForgeBaseGCodeAssignCapability)
