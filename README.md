@@ -2,11 +2,13 @@
 
 OrcaSlicer-Plugin zur Anbindung an **ForgeBase** mit getrenntem Konfigurations-/Login-Fenster, Live-FDM-Monitor und Aufträge-Ansicht.
 
-## Features (v0.6.0)
+## Features (v0.7.0)
 
-- **G-Code beim Slicen direkt einem Auftrag zuordnen:** Über die Orca-Slicing-Pipeline (`psGCodePostProcess`) wird die frisch geslicte G-Code-Datei erfasst und automatisch ein Auswahl-Popup geöffnet – dort wählst du Auftrag & Position (landet direkt im Tab **Fertigungsdaten** in ForgeBase) oder klickst auf **„Kein Auftrag (Überspringen)“**. Alternativ jederzeit manuell über *Plugins → `ForgeBase G-Code an Auftrag senden`*.
-- **Auftragsnummer im Live-Monitor:** Läuft auf einem Drucker ein Druckjob zu einem ForgeBase-Auftrag, erscheint das blaue **Auftrag-Badge** inkl. Positionsnummer direkt auf der Drucker-Kachel.
-- **Sauber getrennte Einstellungen:** Kein Login-Block in der Hauptansicht. Server-URL, Benutzername, Login-Token und Optionen lassen sich entweder über **`⚙ Konfigurieren`** oben rechts, über **Plugins → `ForgeBase Einstellungen` → Run** oder im offiziellen Reiter **Plugins → ForgeBase Integration → Config** verwalten *(Passwort wird nicht gespeichert)*.
+- **Ein einziger, aufgeräumter `ForgeBase`-Tab mit Untertab-Menü (`Monitor` · `Aufträge` · `Konfiguration`):**
+  - **`Monitor`:** Gruppiert nach **AKTIV & ONLINE** (große Live-Karten mit Druckfortschritt, Auftragsnummer-Badge, Temperaturen, geladenen Filamenten & WebUI-Link) und **OFFLINE** (kompaktes 2-Spalten-Grid) mit `Alle / Aktiv / Offline`-Filter & `Nur Monitor`-Schalter.
+  - **`Aufträge`:** Direkte Übersicht aller offenen & aktiven 3D-Druck-Aufträge inkl. Suche, Filter, **G-Code zuordnen**-Button und optionalem **Popup ↗**.
+  - **`Konfiguration`:** Direkte Anmeldung & Verbindungsverwaltung im selben Tab *(Passwort wird nicht gespeichert)*.
+- **G-Code beim Slicen/Hochladen direkt einem Auftrag zuordnen:** Erfasst die geslicte G-Code-Datei automatisch mit dem echten Orca-Dateinamen und öffnet das Zuordnungs-Popup für Auftrag & Position (landet in ForgeBase unter **Fertigungsdaten**).
 - **Zwei klare Haupt-Tabs (`ForgeBase` & `Aufträge`):**
   - **`ForgeBase`:** Reiner Live-FDM-Überwachungsmonitor (filtert automatisch auf FDM-3D-Drucker ohne Laser/CNC/SLA/SLS/Trockner, zeigt Status, Fortschritt, Restzeit, Düsen-/Betttemperaturen und geladene Materialien).
   - **`Aufträge`:** Direkter Button **`Aufträge-Popup öffnen`** für ein separates Aufträge-Fenster plus Live-Ansicht und Filter für alle offenen 3D-Druck-Aufträge.

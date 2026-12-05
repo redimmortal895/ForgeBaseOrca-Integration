@@ -6,14 +6,16 @@
 # name = "ForgeBase Integration"
 # description = "FDM-Überwachungsmonitor, Aufträge-Tab mit Popup, G-Code-Auftragszuordnung beim Slicen sowie getrenntes Login-/Einstellungsfenster für ForgeBase."
 # author = "redimmortal895"
-# version = "0.6.1"
+# version = "0.7.1"
 # ///
 
+import base64
 from concurrent.futures import ThreadPoolExecutor
 from datetime import datetime
 import json
 import os
 import re
+import tempfile
 import threading
 import urllib.error
 import urllib.parse
@@ -225,34 +227,235 @@ def parse_gcode_quick_meta(raw_bytes: bytes) -> dict:
 
 _CAPTURED_GCODE_LOCK = threading.Lock()
 _CAPTURED_GCODE: dict | None = None
+_GCODE_DIAG = {
+    "slicing_cap_registered": False,
+    "last_step_seen": "",
+    "last_lifecycle_event": "",
+    "last_ctx_info": "",
+    "last_capture_error": "",
+}
 
 
-def store_captured_gcode(gcode_path: str) -> bool:
-    """Read freshly sliced G-code from Orca's gcode_dir into memory for order assignment."""
+def _extract_orca_input_base_name() -> str:
+    """Read the active project or first object name from orca.host (call on UI thread when possible)."""
+    try:
+        host = getattr(orca, "host", None)
+        if host is None:
+            return ""
+        # 1. Plater project / plate name
+        plater_fn = getattr(host, "plater", None)
+        plater = plater_fn() if callable(plater_fn) else plater_fn
+        if plater is not None:
+            for attr in ("get_project_filename", "project_filename", "project_name", "get_project_name"):
+                v = getattr(plater, attr, None)
+                if callable(v):
+                    try:
+                        v = v()
+                    except Exception:
+                        v = None
+                if v and str(v).strip():
+                    stem = os.path.splitext(os.path.basename(str(v).strip()))[0]
+                    if stem:
+                        return stem
+        # 2. Active 3D model first object name
+        model_fn = getattr(host, "model", None)
+        mdl = model_fn() if callable(model_fn) else model_fn
+        if mdl is not None:
+            objs = getattr(mdl, "objects", None)
+            if callable(objs):
+                try:
+                    objs = objs()
+                except Exception:
+                    objs = None
+            if objs:
+                for obj in objs:
+                    for attr in ("name", "input_file"):
+                        ov = getattr(obj, attr, None)
+                        if ov and str(ov).strip():
+                            stem = os.path.splitext(os.path.basename(str(ov).strip()))[0]
+                            if stem:
+                                return stem
+    except Exception:
+        pass
+    return ""
+
+
+def _build_orca_formatted_filename(base_name: str, raw_bytes: bytes) -> str:
+    """Build OrcaSlicer's output filename using filename_format + G-code header/footer metadata."""
+    if not raw_bytes:
+        return f"{base_name}.gcode" if base_name else f"OrcaSlicer_{datetime.now().strftime('%Y%m%d_%H%M%S')}.gcode"
+
+    head = raw_bytes[:65536]
+    tail = raw_bytes[-65536:] if len(raw_bytes) > 65536 else b""
+    text = (head + b"\n" + tail).decode("utf-8", errors="ignore")
+
+    meta = parse_gcode_quick_meta(raw_bytes)
+    m_fmt = re.search(r";\s*filename_format\s*=\s*([^\r\n]+)", text, re.IGNORECASE)
+    fmt = m_fmt.group(1).strip() if m_fmt else ""
+
+    m_fil = re.search(r";\s*filament_type\s*=\s*([^\r\n]+)", text, re.IGNORECASE)
+    fil_type = ""
+    if m_fil:
+        fil_parts = [p.strip().strip('"') for p in re.split(r"[;,]", m_fil.group(1)) if p.strip()]
+        if fil_parts:
+            fil_type = fil_parts[0]
+
+    m_noz = re.search(r";\s*nozzle_diameter\s*=\s*([0-9]+(?:[.,][0-9]+)?)", text, re.IGNORECASE)
+    nozzle = m_noz.group(1).replace(",", ".") if m_noz else ""
+
+    # Kompakte Druckzeit wie Orca (z. B. "8h39m" statt "8h 39m 12s")
+    compact_time = ""
+    if meta.get("print_time"):
+        parts_t = re.findall(r"(\d+)\s*([dhm])", meta["print_time"].lower())
+        compact_time = "".join(f"{n}{u}" for n, u in parts_t)
+
+    weight_str = ""
+    if meta.get("weight_g"):
+        try:
+            w_val = float(meta["weight_g"])
+            weight_str = f"{w_val:.1f}".rstrip("0").rstrip(".") if w_val >= 100 else f"{w_val:.1f}"
+        except ValueError:
+            weight_str = str(meta["weight_g"])
+
+    if not base_name:
+        for pat in (
+            r";\s*filename\s*=\s*([^\r\n]+)",
+            r";\s*output_filename\s*=\s*([^\r\n]+)",
+            r";\s*object_name\s*=\s*([^\r\n]+)",
+        ):
+            m = re.search(pat, text, re.IGNORECASE)
+            if m:
+                cand = os.path.splitext(os.path.basename(m.group(1).strip()))[0]
+                if cand and not cand.startswith(".OrcaSlicer"):
+                    base_name = cand
+                    break
+
+    if fmt and base_name:
+        rendered = fmt
+        repls = {
+            "{input_filename_base}": base_name,
+            "[input_filename_base]": base_name,
+            "{filament_type[0]}": fil_type,
+            "{filament_type[initial_tool]}": fil_type,
+            "[filament_type[0]]": fil_type,
+            "{total_weight}": weight_str,
+            "[total_weight]": weight_str,
+            "{print_time}": compact_time,
+            "[print_time]": compact_time,
+            "{layer_height}": str(meta.get("layer_height") or ""),
+            "{nozzle_diameter[0]}": nozzle,
+            "{plate_name}": "",
+        }
+        for k, v in repls.items():
+            rendered = rendered.replace(k, v)
+        # Nicht aufgelöste Platzhalter entfernen & doppelte Trennzeichen säubern
+        rendered = re.sub(r"\{[^}]*\}|\[[^\]]*\]", "", rendered)
+        rendered = re.sub(r"[_-]{2,}", "_", rendered).strip(" _-.")
+        if rendered:
+            if not rendered.lower().endswith((".gcode", ".gco", ".bgcode", ".3mf")):
+                rendered += ".gcode"
+            return rendered
+
+    if base_name:
+        parts = [base_name]
+        if fil_type:
+            parts.append(fil_type)
+        if weight_str:
+            parts.append(f"{weight_str}g")
+        if compact_time:
+            parts.append(compact_time)
+        return "_".join(parts) + ".gcode"
+
+    return f"OrcaSlicer_{datetime.now().strftime('%Y%m%d_%H%M%S')}.gcode"
+
+
+def _resolve_clean_gcode_filename(raw_name: str, raw_bytes: bytes) -> str:
+    """Turn Orca temp names like '.OrcaSlicer.upload.2283-...' into the real Orca output filename."""
+    base = os.path.basename(str(raw_name or "").strip())
+    is_temp = (
+        not base
+        or base.startswith(".OrcaSlicer.")
+        or base.startswith("OrcaSlicer.")
+        or ".upload." in base
+    )
+    if not is_temp:
+        if not base.lower().endswith((".gcode", ".gco", ".bgcode", ".3mf")):
+            base += ".gcode"
+        return base
+
+    input_base = _extract_orca_input_base_name()
+    return _build_orca_formatted_filename(input_base, raw_bytes)
+
+
+def store_captured_gcode_bytes(raw_bytes: bytes, filename: str) -> bool:
+    """Store G-code bytes directly into the assignment buffer."""
     global _CAPTURED_GCODE
+    if not raw_bytes:
+        return False
+    clean_name = _resolve_clean_gcode_filename(filename, raw_bytes)
+    meta = parse_gcode_quick_meta(raw_bytes)
+    with _CAPTURED_GCODE_LOCK:
+        _CAPTURED_GCODE = {
+            "bytes": raw_bytes,
+            "filename": clean_name,
+            "size": len(raw_bytes),
+            "meta": meta,
+            "captured_at": datetime.now().strftime("%H:%M:%S"),
+            "prompted": False,
+        }
+    _GCODE_DIAG["last_capture_error"] = ""
+    return True
+
+
+def store_captured_gcode(gcode_path: str, output_name: str = "") -> bool:
+    """Read freshly sliced G-code from Orca's gcode_dir or temp dir into memory."""
     if not gcode_path or not os.path.isfile(gcode_path):
+        _GCODE_DIAG["last_capture_error"] = f"Pfad nicht gefunden: {gcode_path}"
         return False
     try:
         with open(gcode_path, "rb") as fh:
             raw_bytes = fh.read()
         if not raw_bytes:
+            _GCODE_DIAG["last_capture_error"] = "G-Code-Datei ist leer."
             return False
-        filename = os.path.basename(gcode_path) or "druckjob.gcode"
-        if not filename.lower().endswith((".gcode", ".gco", ".bgcode", ".3mf")):
-            filename += ".gcode"
-        meta = parse_gcode_quick_meta(raw_bytes)
-        with _CAPTURED_GCODE_LOCK:
-            _CAPTURED_GCODE = {
-                "bytes": raw_bytes,
-                "filename": filename,
-                "size": len(raw_bytes),
-                "meta": meta,
-                "captured_at": datetime.now().strftime("%H:%M:%S"),
-                "prompted": False,
-            }
-        return True
-    except Exception:
+        return store_captured_gcode_bytes(raw_bytes, output_name or gcode_path)
+    except Exception as exc:
+        _GCODE_DIAG["last_capture_error"] = str(exc)
         return False
+
+
+def _try_capture_gcode_from_lifecycle_ctx(ctx) -> bool:
+    """Inspect LifecycleEventContext for a G-code path (including Orca's %TEMP% upload files)."""
+    if ctx is None:
+        return False
+    temp_dir = tempfile.gettempdir()
+    info_parts = []
+    preferred_name = ""
+    for n_attr in ("output_name", "display_name", "remote_name", "job_name"):
+        nv = getattr(ctx, n_attr, None)
+        if nv and str(nv).strip():
+            preferred_name = str(nv).strip()
+            break
+
+    for attr in ("path", "gcode_path", "file_path", "output_path", "name", "msg"):
+        val = getattr(ctx, attr, None)
+        if not val:
+            continue
+        sval = str(val).strip()
+        if not sval:
+            continue
+        info_parts.append(f"{attr}={sval[:80]}")
+        candidates = [sval]
+        if not os.path.isabs(sval):
+            candidates.append(os.path.join(temp_dir, sval))
+        for cand in candidates:
+            if os.path.isfile(cand):
+                if store_captured_gcode(cand, output_name=preferred_name or cand):
+                    _GCODE_DIAG["last_ctx_info"] = "; ".join(info_parts)
+                    return True
+    if info_parts:
+        _GCODE_DIAG["last_ctx_info"] = "; ".join(info_parts)
+    return False
 
 
 def format_duration(seconds) -> str:
@@ -787,411 +990,861 @@ MONITOR_PAGE_HTML = r"""<!doctype html>
 <head>
   <meta charset="utf-8" />
   <style>
-__COMMON_CSS__
-    .card.status-printing { border-color: rgba(59, 130, 246, 0.55); }
-    .card.status-paused { border-color: rgba(245, 158, 11, 0.55); }
-    .card.status-error { border-color: rgba(239, 68, 68, 0.55); }
-    .card.status-offline { opacity: 0.78; }
-    .card-head {
+    :root {
+      --bg: #0b111d;
+      --sidebar: #0e1523;
+      --surface: #121a29;
+      --surface-2: #182235;
+      --surface-3: #0e1624;
+      --border: rgba(148, 163, 184, 0.16);
+      --border-strong: rgba(59, 130, 246, 0.5);
+      --text: #f1f5f9;
+      --muted: #94a3b8;
+      --subtle: #64748b;
+      --blue: #3b82f6;
+      --blue-soft: rgba(59, 130, 246, 0.16);
+      --cyan: #2dd4bf;
+      --green: #34d399;
+      --green-soft: rgba(16, 185, 129, 0.14);
+      --amber: #fbbf24;
+      --amber-soft: rgba(245, 158, 11, 0.14);
+      --red: #fb7185;
+      --red-soft: rgba(244, 63, 94, 0.14);
+    }
+    * { box-sizing: border-box; }
+    html, body {
+      margin: 0;
+      padding: 0;
+      height: 100%;
+      background: var(--bg);
+      color: var(--text);
+      font-family: ui-sans-serif, system-ui, -apple-system, "Segoe UI", Roboto, sans-serif;
+      font-size: 13px;
+      line-height: 1.45;
+      overflow: hidden;
+    }
+
+    /* App Shell: Fixed Left Sidebar + Scrollable Main Pane */
+    .app-layout {
       display: flex;
+      height: 100vh;
+      width: 100vw;
+      overflow: hidden;
+    }
+
+    /* Left Sidebar */
+    .sidebar {
+      width: 224px;
+      flex-shrink: 0;
+      background: var(--sidebar);
+      border-right: 1px solid var(--border);
+      display: flex;
+      flex-direction: column;
       justify-content: space-between;
-      align-items: flex-start;
-      gap: 10px;
+      padding: 16px 12px 14px;
     }
-    .card-title { font-size: 15px; font-weight: 700; line-height: 1.25; }
-    .card-sub { font-size: 12px; color: var(--orca-muted, #a1a1aa); margin-top: 2px; }
-    .badge {
-      padding: 3px 8px;
-      border-radius: 999px;
-      font-size: 11px;
-      font-weight: 700;
-      white-space: nowrap;
-      border: 1px solid transparent;
+    .sb-top { display: flex; flex-direction: column; gap: 18px; }
+    .sb-brand {
+      display: flex; align-items: center; gap: 11px;
+      padding: 4px 6px 14px;
+      border-bottom: 1px solid var(--border);
     }
-    .badge.printing { background: rgba(59, 130, 246, 0.16); color: #3b82f6; border-color: rgba(59, 130, 246, 0.4); }
-    .badge.paused { background: rgba(245, 158, 11, 0.16); color: #d97706; border-color: rgba(245, 158, 11, 0.4); }
-    .badge.finished { background: rgba(16, 185, 129, 0.16); color: #10b981; border-color: rgba(16, 185, 129, 0.4); }
-    .badge.ready { background: rgba(16, 185, 129, 0.15); color: #10b981; border-color: rgba(16, 185, 129, 0.35); }
-    .badge.error { background: rgba(239, 68, 68, 0.15); color: #ef4444; border-color: rgba(239, 68, 68, 0.35); }
-    .badge.offline { background: rgba(148, 163, 184, 0.14); color: var(--orca-muted, #a1a1aa); border-color: rgba(148, 163, 184, 0.25); }
+    .brand-logo {
+      width: 34px; height: 34px; border-radius: 10px;
+      background: linear-gradient(135deg, #2563eb, #06b6d4);
+      display: inline-flex; align-items: center; justify-content: center;
+      font-size: 17px; color: #fff; font-weight: 800; flex-shrink: 0;
+      box-shadow: 0 4px 12px rgba(37, 99, 235, 0.35);
+    }
+    .brand-name { font-size: 16px; font-weight: 800; letter-spacing: -0.02em; line-height: 1.15; }
+    .brand-sub { font-size: 11px; color: var(--subtle); font-weight: 500; margin-top: 2px; }
+
+    /* Vertical Navigation */
+    .sb-nav { display: flex; flex-direction: column; gap: 4px; }
+    .nav-item {
+      position: relative;
+      display: flex; align-items: center; justify-content: space-between; gap: 10px;
+      width: 100%; padding: 10px 12px; border-radius: 11px;
+      border: 1px solid transparent; background: transparent; color: var(--muted);
+      font-size: 13px; font-weight: 600; cursor: pointer; text-align: left;
+      transition: all .14s ease;
+    }
+    .nav-item:hover { background: rgba(148, 163, 184, 0.08); color: var(--text); }
+    .nav-item.active {
+      background: linear-gradient(90deg, rgba(37, 99, 235, 0.22), rgba(37, 99, 235, 0.08));
+      border-color: rgba(59, 130, 246, 0.35);
+      color: #93c5fd;
+    }
+    .nav-item.active::before {
+      content: "";
+      position: absolute; left: -12px; top: 6px; bottom: 6px; width: 3.5px;
+      border-radius: 0 4px 4px 0; background: #3b82f6;
+    }
+    .nav-left { display: inline-flex; align-items: center; gap: 10px; min-width: 0; }
+    .nav-icon { width: 17px; height: 17px; flex-shrink: 0; opacity: 0.85; }
+    .nav-item.active .nav-icon { opacity: 1; color: #60a5fa; }
+    .nav-badge {
+      display: inline-flex; align-items: center; justify-content: center;
+      min-width: 22px; height: 20px; padding: 0 6px; border-radius: 999px;
+      font-size: 11px; font-weight: 700; font-family: ui-monospace, monospace;
+      background: rgba(148, 163, 184, 0.14); color: var(--muted);
+    }
+    .nav-item.active .nav-badge { background: #2563eb; color: #fff; }
+
+    /* Sidebar Footer Connection Box */
+    .sb-conn {
+      padding: 11px 12px; border-radius: 12px;
+      background: var(--surface); border: 1px solid var(--border);
+      display: flex; flex-direction: column; gap: 3px;
+    }
+    .sb-conn-status {
+      display: inline-flex; align-items: center; gap: 7px;
+      font-size: 12px; font-weight: 700; color: var(--green);
+    }
+    .sb-conn.disconnected .sb-conn-status { color: var(--amber); }
+    .conn-dot { width: 7px; height: 7px; border-radius: 999px; background: currentColor; flex-shrink: 0; }
+    .sb-conn-host {
+      font-size: 11px; color: var(--muted); font-family: ui-monospace, monospace;
+      overflow: hidden; text-overflow: ellipsis; white-space: nowrap;
+    }
+
+    /* Main Content Pane */
+    .main-pane {
+      flex: 1;
+      min-width: 0;
+      overflow-y: auto;
+      padding: 20px 26px 32px;
+    }
+    .main-inner { max-width: 1100px; margin: 0 auto; display: flex; flex-direction: column; gap: 14px; }
+
+    /* Page Header */
+    .page-header {
+      display: flex; flex-wrap: wrap; align-items: flex-start; justify-content: space-between;
+      gap: 12px; padding-bottom: 4px;
+    }
+    .page-title { margin: 0; font-size: 21px; font-weight: 800; letter-spacing: -0.02em; color: #f8fafc; }
+
+    /* Right Controls */
+    .controls-col { display: flex; flex-direction: column; align-items: flex-end; gap: 4px; }
+    .controls-row { display: flex; align-items: center; gap: 8px; flex-wrap: wrap; }
+    .toggle-pill {
+      display: inline-flex; align-items: center; gap: 7px;
+      padding: 5px 12px 5px 7px; border-radius: 999px; cursor: pointer; user-select: none;
+      border: 1px solid var(--border); background: var(--surface-2); color: var(--muted);
+      font-size: 11px; font-weight: 700; transition: all .15s;
+    }
+    .toggle-pill.on { background: #2563eb; border-color: #3b82f6; color: #fff; }
+    .toggle-knob {
+      width: 14px; height: 14px; border-radius: 999px; background: #fff;
+      box-shadow: 0 1px 3px rgba(0,0,0,0.4);
+    }
+    .ctrl-select, .ctrl-btn {
+      padding: 5px 10px; border-radius: 10px; border: 1px solid var(--border);
+      background: var(--surface-2); color: var(--text); font-size: 11px; font-weight: 600;
+      cursor: pointer; outline: none;
+    }
+    .ctrl-btn:hover, .ctrl-select:hover { border-color: rgba(148, 163, 184, 0.45); }
+    .ctrl-btn.primary { background: #2563eb; border-color: #3b82f6; color: #fff; }
+    .ctrl-btn.primary:hover { background: #1d4ed8; }
+    .stand-lbl { font-size: 10px; color: var(--subtle); font-family: ui-monospace, monospace; }
+
+    /* KPI + Filter Bar */
+    .kpi-bar {
+      display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between; gap: 10px;
+    }
+    .kpi-group, .filter-group { display: flex; align-items: center; gap: 7px; flex-wrap: wrap; }
+    .kpi-pill {
+      display: inline-flex; align-items: center; gap: 6px;
+      padding: 5px 12px; border-radius: 999px; font-size: 11px; font-weight: 600;
+      background: var(--surface); border: 1px solid var(--border); color: var(--muted);
+    }
+    .kpi-pill.printing {
+      background: var(--blue-soft); border-color: rgba(59, 130, 246, 0.45); color: #93c5fd;
+    }
+    .filter-pill {
+      padding: 5px 12px; border-radius: 999px; font-size: 11px; font-weight: 600;
+      background: var(--surface); border: 1px solid var(--border); color: var(--muted);
+      cursor: pointer; transition: all .14s;
+    }
+    .filter-pill:hover { color: var(--text); border-color: rgba(148, 163, 184, 0.35); }
+    .filter-pill.active { background: var(--surface-2); border-color: rgba(148, 163, 184, 0.45); color: #fff; }
+
+    /* Section Headings */
+    .sec-title {
+      font-size: 11px; font-weight: 700; letter-spacing: 0.06em; text-transform: uppercase;
+      color: var(--subtle); margin: 4px 0 8px;
+    }
+
+    /* Active Printer Cards */
+    .active-stack { display: flex; flex-direction: column; gap: 12px; }
+    .offline-grid { display: grid; grid-template-columns: repeat(auto-fill, minmax(320px, 1fr)); gap: 12px; }
+
+    .p-card {
+      background: var(--surface); border: 1px solid var(--border); border-radius: 16px;
+      padding: 16px 18px; display: flex; flex-direction: column; gap: 12px;
+    }
+    .p-card.printing { border-color: var(--border-strong); box-shadow: 0 0 0 1px rgba(59, 130, 246, 0.12); }
+    .p-card.paused { border-color: rgba(245, 158, 11, 0.45); }
+    .p-card.error { border-color: rgba(244, 63, 94, 0.45); }
+    .p-card.offline { opacity: 0.82; padding: 14px 16px; }
+
+    .p-head { display: flex; align-items: flex-start; justify-content: space-between; gap: 12px; }
+    .p-name { font-size: 16px; font-weight: 800; color: #f8fafc; }
+    .p-sub { font-size: 12px; color: var(--muted); margin-top: 2px; }
+    .p-badges { display: flex; align-items: center; gap: 8px; flex-wrap: wrap; }
+    .st-pill {
+      display: inline-flex; align-items: center; gap: 6px;
+      padding: 4px 12px; border-radius: 999px; font-size: 11px; font-weight: 700;
+      border: 1px solid var(--border); background: var(--surface-2); color: var(--muted);
+    }
+    .st-pill.printing { background: #2563eb; border-color: #3b82f6; color: #fff; }
+    .st-pill.ready { background: var(--green-soft); border-color: rgba(52, 211, 153, 0.35); color: var(--green); }
+    .st-pill.paused { background: var(--amber-soft); border-color: rgba(245, 158, 11, 0.35); color: var(--amber); }
+    .st-pill.error { background: var(--red-soft); border-color: rgba(244, 63, 94, 0.35); color: var(--red); }
+    .webui-link {
+      display: inline-flex; align-items: center; gap: 4px;
+      padding: 4px 10px; border-radius: 999px; font-size: 11px; font-weight: 600;
+      border: 1px solid var(--border); background: var(--surface-2); color: var(--muted);
+      text-decoration: none;
+    }
+    .webui-link:hover { color: #fff; border-color: rgba(148, 163, 184, 0.45); }
+
+    /* Job Box */
     .job-box {
-      padding: 9px 10px;
-      border-radius: 8px;
-      border: 1px solid var(--orca-border, rgba(148, 163, 184, 0.22));
-      display: flex;
-      flex-direction: column;
-      gap: 6px;
+      padding: 12px 14px; border-radius: 12px;
+      background: var(--surface-3); border: 1px solid var(--border);
+      display: flex; flex-direction: column; gap: 8px;
     }
-    .job-row { display: flex; justify-content: space-between; gap: 8px; align-items: center; font-size: 12px; }
-    .job-name { font-family: ui-monospace, Consolas, monospace; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
-    .progress-track { width: 100%; height: 6px; border-radius: 999px; background: rgba(148, 163, 184, 0.2); overflow: hidden; }
-    .progress-fill { height: 100%; background: var(--orca-accent, #00aeae); border-radius: 999px; }
-    .metrics { display: grid; grid-template-columns: 1fr 1fr; gap: 8px; }
-    .metric {
-      padding: 8px 10px;
-      border-radius: 8px;
-      border: 1px solid var(--orca-border, rgba(148, 163, 184, 0.2));
-      display: flex;
-      flex-direction: column;
-      gap: 3px;
+    .job-top { display: flex; align-items: center; justify-content: space-between; gap: 12px; flex-wrap: wrap; }
+    .job-title-wrap { display: flex; align-items: center; gap: 8px; flex-wrap: wrap; min-width: 0; }
+    .job-name { font-size: 14px; font-weight: 800; color: #f8fafc; font-family: ui-monospace, monospace; word-break: break-all; }
+    .job-order-pill {
+      display: inline-flex; align-items: center; gap: 4px;
+      padding: 2px 9px; border-radius: 999px; font-size: 11px; font-weight: 700;
+      background: rgba(37, 99, 235, 0.22); border: 1px solid rgba(59, 130, 246, 0.5); color: #93c5fd;
     }
-    .metric-label { font-size: 11px; color: var(--orca-muted, #a1a1aa); }
-    .metric-val { font-family: ui-monospace, Consolas, monospace; font-weight: 600; font-size: 12px; }
-    .materials { display: flex; flex-wrap: wrap; gap: 6px; }
-    .mat-pill {
-      display: inline-flex;
-      align-items: center;
-      gap: 5px;
-      padding: 3px 8px;
-      border-radius: 999px;
-      font-size: 11px;
-      border: 1px solid var(--orca-border, rgba(148, 163, 184, 0.25));
+    .job-pct { font-size: 17px; font-weight: 800; font-family: ui-monospace, monospace; color: var(--cyan); }
+    .prog-track { width: 100%; height: 7px; border-radius: 999px; background: rgba(148, 163, 184, 0.16); overflow: hidden; }
+    .prog-fill { height: 100%; border-radius: 999px; background: linear-gradient(90deg, #3b82f6, #2dd4bf); transition: width .25s ease; }
+    .job-times { font-size: 11px; color: var(--muted); }
+
+    /* Temperatures Row */
+    .sub-label { font-size: 11px; font-weight: 600; color: var(--subtle); margin-bottom: 6px; }
+    .temp-row { display: flex; flex-wrap: wrap; gap: 8px; }
+    .temp-box {
+      flex: 1 1 130px; padding: 8px 11px; border-radius: 10px;
+      background: var(--surface-3); border: 1px solid var(--border);
+      font-size: 12px; font-weight: 600; font-family: ui-monospace, monospace; color: #e2e8f0;
     }
-    .swatch { width: 9px; height: 9px; border-radius: 999px; border: 1px solid rgba(255, 255, 255, 0.35); flex-shrink: 0; }
-    .card-foot {
-      display: flex;
-      justify-content: space-between;
-      align-items: center;
-      gap: 8px;
-      font-size: 11.5px;
-      color: var(--orca-muted, #a1a1aa);
-      border-top: 1px solid var(--orca-border, rgba(148, 163, 184, 0.2));
-      padding-top: 8px;
+    .temp-box.active { border-color: rgba(59, 130, 246, 0.65); background: rgba(37, 99, 235, 0.12); color: #fff; }
+    .temp-box-lbl { display: block; font-size: 10px; color: var(--subtle); font-family: ui-sans-serif, system-ui, sans-serif; margin-bottom: 2px; }
+
+    /* Filaments Row */
+    .fil-row { display: flex; flex-wrap: wrap; gap: 7px; }
+    .fil-pill {
+      display: inline-flex; align-items: center; gap: 6px;
+      padding: 4px 10px; border-radius: 999px; font-size: 11px; font-weight: 600;
+      background: var(--surface-3); border: 1px solid var(--border); color: #e2e8f0;
     }
+    .fil-dot { width: 9px; height: 9px; border-radius: 999px; border: 1px solid rgba(255,255,255,0.28); flex-shrink: 0; }
+
+    /* Card Footer */
+    .p-foot {
+      display: flex; align-items: center; justify-content: space-between; gap: 8px;
+      padding-top: 8px; border-top: 1px solid rgba(148, 163, 184, 0.1);
+      font-size: 11px; color: var(--subtle); font-family: ui-monospace, monospace;
+    }
+    .mon-ok { color: var(--green); font-family: ui-sans-serif, system-ui, sans-serif; font-weight: 600; }
+
+    /* Orders Sub-Tab */
+    .orders-toolbar { display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between; gap: 10px; }
+    .search-input {
+      flex: 1 1 240px; padding: 8px 12px; border-radius: 10px;
+      border: 1px solid var(--border); background: var(--surface); color: var(--text); font-size: 12px; outline: none;
+    }
+    .search-input:focus { border-color: var(--blue); }
+    .orders-grid { display: grid; grid-template-columns: repeat(auto-fill, minmax(320px, 1fr)); gap: 12px; }
+    .o-card {
+      background: var(--surface); border: 1px solid var(--border); border-radius: 14px;
+      padding: 14px 16px; display: flex; flex-direction: column; gap: 8px;
+    }
+    .o-card.active { border-color: rgba(59, 130, 246, 0.45); }
+    .o-head { display: flex; align-items: flex-start; justify-content: space-between; gap: 8px; }
+    .o-num { font-family: ui-monospace, monospace; font-size: 11px; font-weight: 700; color: #93c5fd; }
+    .o-title { font-size: 14px; font-weight: 700; color: #f8fafc; margin-top: 2px; }
+    .o-meta { font-size: 11px; color: var(--muted); display: flex; flex-wrap: wrap; gap: 8px; }
+
+    /* Config Sub-Tab */
+    .cfg-card {
+      max-width: 560px; background: var(--surface); border: 1px solid var(--border);
+      border-radius: 16px; padding: 18px 20px; display: flex; flex-direction: column; gap: 12px;
+    }
+    .cfg-field label { display: block; font-size: 11px; font-weight: 600; color: #cbd5e1; margin-bottom: 5px; }
+    .cfg-field input, .cfg-field select {
+      width: 100%; padding: 8px 11px; border-radius: 10px;
+      border: 1px solid var(--border); background: var(--surface-3); color: var(--text); font-size: 12px; outline: none;
+    }
+    .cfg-field input:focus { border-color: var(--blue); }
+    .cfg-actions { display: flex; flex-wrap: wrap; gap: 8px; padding-top: 4px; }
+
+    .banner {
+      padding: 10px 14px; border-radius: 12px; font-size: 12px; font-weight: 600;
+      border: 1px solid var(--border); background: var(--surface-2);
+    }
+    .banner.err { background: var(--red-soft); border-color: rgba(244, 63, 94, 0.4); color: var(--red); }
+    .banner.ok { background: var(--green-soft); border-color: rgba(52, 211, 153, 0.4); color: var(--green); }
+    .empty-box {
+      padding: 36px 20px; text-align: center; border-radius: 16px;
+      background: var(--surface); border: 1px dashed var(--border); color: var(--muted);
+    }
+    .hidden { display: none !important; }
   </style>
 </head>
 <body>
-  <div class="shell">
-    <header class="topbar">
-      <div class="brand">
-        <h1>ForgeBase FDM-Monitor</h1>
-        <span id="conn-pill" class="conn-pill"><span class="dot"></span><span id="conn-text">Nicht verbunden</span></span>
+  <div class="app-layout">
+    <!-- Fixed Left Sidebar -->
+    <aside class="sidebar">
+      <div class="sb-top">
+        <div class="sb-brand">
+          <div class="brand-logo">⚡</div>
+          <div>
+            <div class="brand-name">ForgeBase</div>
+            <div class="brand-sub">OrcaSlicer Plugin</div>
+          </div>
+        </div>
+
+        <nav class="sb-nav" role="tablist" aria-label="ForgeBase Bereiche">
+          <button id="tabBtnMonitor" type="button" class="nav-item active" data-tab="monitor">
+            <span class="nav-left">
+              <svg class="nav-icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><rect x="2" y="3" width="20" height="14" rx="2"/><path d="M8 21h8M12 17v4"/><path d="M6 11h3l2-3 2 5 2-2h3"/></svg>
+              <span>Monitor</span>
+            </span>
+            <span id="badgeMonitor" class="nav-badge">0</span>
+          </button>
+
+          <button id="tabBtnOrders" type="button" class="nav-item" data-tab="orders">
+            <span class="nav-left">
+              <svg class="nav-icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><rect x="8" y="2" width="8" height="4" rx="1"/><path d="M16 4h2a2 2 0 0 1 2 2v14a2 2 0 0 1-2 2H6a2 2 0 0 1-2-2V6a2 2 0 0 1 2-2h2"/><path d="M9 12h6M9 16h6"/></svg>
+              <span>Aufträge</span>
+            </span>
+            <span id="badgeOrders" class="nav-badge">0</span>
+          </button>
+
+          <button id="tabBtnConfig" type="button" class="nav-item" data-tab="config">
+            <span class="nav-left">
+              <svg class="nav-icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><circle cx="12" cy="12" r="3"/><path d="M19.4 15a1.65 1.65 0 0 0 .33 1.82l.06.06a2 2 0 1 1-2.83 2.83l-.06-.06a1.65 1.65 0 0 0-1.82-.33 1.65 1.65 0 0 0-1 1.51V21a2 2 0 1 1-4 0v-.09A1.65 1.65 0 0 0 9 19.4a1.65 1.65 0 0 0-1.82.33l-.06.06a2 2 0 1 1-2.83-2.83l.06-.06a1.65 1.65 0 0 0 .33-1.82 1.65 1.65 0 0 0-1.51-1H3a2 2 0 1 1 0-4h.09A1.65 1.65 0 0 0 4.6 9a1.65 1.65 0 0 0-.33-1.82l-.06-.06a2 2 0 1 1 2.83-2.83l.06.06a1.65 1.65 0 0 0 1.82.33H9a1.65 1.65 0 0 0 1-1.51V3a2 2 0 1 1 4 0v.09a1.65 1.65 0 0 0 1 1.51 1.65 1.65 0 0 0 1.82-.33l.06-.06a2 2 0 1 1 2.83 2.83l-.06.06a1.65 1.65 0 0 0-.33 1.82V9a1.65 1.65 0 0 0 1.51 1H21a2 2 0 1 1 0 4h-.09a1.65 1.65 0 0 0-1.51 1z"/></svg>
+              <span>Konfiguration</span>
+            </span>
+          </button>
+        </nav>
       </div>
-      <div class="controls">
-        <label class="check-label">
-          <input id="monitor-only" type="checkbox" checked />
-          <span>Nur Monitor</span>
-        </label>
-        <label class="check-label">
-          <span>Auto:</span>
-          <select id="auto-refresh">
-            <option value="0">Aus</option>
-            <option value="5">5s</option>
-            <option value="10" selected>10s</option>
-            <option value="30">30s</option>
-          </select>
-        </label>
-        <button id="refresh-btn" type="button">↻ Aktualisieren</button>
-        <button id="orders-btn" class="primary" type="button">Aufträge</button>
-        <button id="settings-btn" class="icon-btn" type="button" title="ForgeBase konfigurieren & Login">⚙ Konfigurieren</button>
+
+      <!-- Bottom Connection Card -->
+      <div id="connCard" class="sb-conn disconnected">
+        <div class="sb-conn-status">
+          <span class="conn-dot"></span>
+          <span id="connStatusText">Nicht verbunden</span>
+        </div>
+        <div id="connHostText" class="sb-conn-host">—</div>
       </div>
-    </header>
+    </aside>
 
-    <div id="error-box" class="alert hidden"></div>
+    <!-- Scrollable Main Content -->
+    <main class="main-pane">
+      <div class="main-inner">
+        <div class="page-header">
+          <h1 id="pageTitle" class="page-title">FDM-Monitor</h1>
 
-    <div id="summary-bar" class="summary-bar">
-      <div id="summary-chips" class="summary-chips"></div>
-      <div id="last-updated">Noch nicht abgerufen</div>
-    </div>
+          <div class="controls-col">
+            <div class="controls-row">
+              <button id="monitorOnlyBtn" type="button" class="toggle-pill on" title="Nur Drucker mit aktivem Überwachungsmonitor zeigen">
+                <span class="toggle-knob"></span>
+                <span>Nur Monitor</span>
+              </button>
+              <select id="autoRefreshSel" class="ctrl-select" title="Automatisches Aktualisieren">
+                <option value="5">Auto: 5s</option>
+                <option value="10" selected>Auto: 10s</option>
+                <option value="30">Auto: 30s</option>
+                <option value="0">Auto: Aus</option>
+              </select>
+              <button id="refreshBtn" type="button" class="ctrl-btn" title="Jetzt aktualisieren">↻</button>
+            </div>
+            <span id="standLbl" class="stand-lbl">Stand: --:--:--</span>
+          </div>
+        </div>
 
-    <div id="devices-container"></div>
+        <div id="globalError" class="banner err hidden"></div>
+
+        <!-- SUB-TAB 1: MONITOR -->
+        <section id="panelMonitor">
+          <div class="kpi-bar" style="margin-bottom: 12px;">
+            <div class="kpi-group">
+              <span id="kpiTotal" class="kpi-pill">FDM-Drucker: 0 / 0</span>
+              <span id="kpiOnline" class="kpi-pill">Online: 0</span>
+              <span id="kpiPrinting" class="kpi-pill">● Druckt: 0</span>
+            </div>
+            <div class="filter-group">
+              <button type="button" class="filter-pill active" data-mfilter="all" id="mfAll">Alle (0)</button>
+              <button type="button" class="filter-pill" data-mfilter="active" id="mfActive">Aktiv (0)</button>
+              <button type="button" class="filter-pill" data-mfilter="offline" id="mfOffline">Offline (0)</button>
+            </div>
+          </div>
+
+          <div id="monitorContent"></div>
+        </section>
+
+        <!-- SUB-TAB 2: AUFTRÄGE -->
+        <section id="panelOrders" class="hidden">
+          <div class="orders-toolbar" style="margin-bottom: 12px;">
+            <input id="orderSearch" type="text" class="search-input" placeholder="Auftrag suchen (Nummer, Titel, Kunde, Material)…" />
+            <div class="filter-group">
+              <button type="button" class="filter-pill active" data-ofilter="all" id="ofAll">Alle</button>
+              <button type="button" class="filter-pill" data-ofilter="active" id="ofActive">Aktiv</button>
+              <button type="button" class="filter-pill" data-ofilter="open" id="ofOpen">Offen</button>
+              <button type="button" class="ctrl-btn" id="openGcodeBtn">📤 G-Code zuordnen</button>
+              <button type="button" class="ctrl-btn primary" id="openOrdersPopupBtn">Popup ↗</button>
+            </div>
+          </div>
+          <div id="ordersContent"></div>
+        </section>
+
+        <!-- SUB-TAB 3: KONFIGURATION -->
+        <section id="panelConfig" class="hidden">
+          <div class="cfg-card">
+            <div style="font-size:15px;font-weight:800;">ForgeBase Verbindung &amp; Login</div>
+            <div style="font-size:12px;color:var(--muted);">
+              Das Passwort wird nur einmalig zum Abrufen eines sicheren Login-Tokens verwendet und nicht gespeichert.
+            </div>
+            <div id="cfgNotice" class="banner ok hidden"></div>
+            <div id="cfgError" class="banner err hidden"></div>
+            <div class="cfg-field">
+              <label for="cfgUrl">ForgeBase Server-URL</label>
+              <input id="cfgUrl" type="text" placeholder="http://192.168.178.5:90" />
+            </div>
+            <div class="cfg-field">
+              <label for="cfgUser">Benutzername</label>
+              <input id="cfgUser" type="text" placeholder="admin" />
+            </div>
+            <div class="cfg-field">
+              <label for="cfgPass">Passwort (bei bereits bestehendem Login optional)</label>
+              <input id="cfgPass" type="password" placeholder="••••••••" />
+            </div>
+            <div class="cfg-actions">
+              <button id="cfgSaveBtn" type="button" class="ctrl-btn primary">Anmelden &amp; Speichern</button>
+              <button id="cfgLogoutBtn" type="button" class="ctrl-btn">Abmelden</button>
+            </div>
+          </div>
+        </section>
+      </div>
+    </main>
   </div>
 
   <script>
-    const connPill = document.getElementById("conn-pill");
-    const connText = document.getElementById("conn-text");
-    const monitorOnlyEl = document.getElementById("monitor-only");
-    const autoRefreshEl = document.getElementById("auto-refresh");
-    const refreshBtn = document.getElementById("refresh-btn");
-    const ordersBtn = document.getElementById("orders-btn");
-    const settingsBtn = document.getElementById("settings-btn");
-    const errorBox = document.getElementById("error-box");
-    const summaryChips = document.getElementById("summary-chips");
-    const lastUpdatedEl = document.getElementById("last-updated");
-    const devicesContainer = document.getElementById("devices-container");
-
-    let pollTimer = null;
+    const PAGE_TITLES = {
+      monitor: "FDM-Monitor",
+      orders: "Aufträge",
+      config: "Konfiguration"
+    };
+    let activeTab = "monitor";
+    let monitorFilter = "all";
+    let orderFilter = "all";
+    let state = {
+      logged_in: false,
+      config: { server_url: "", username: "", monitor_only: true, auto_refresh_sec: 10 },
+      devices: [],
+      orders: [],
+      updated_at: "",
+      error: "",
+      busy: false
+    };
     let autoTimer = null;
-    let isBusy = false;
-    let isLoggedIn = false;
-    let lastAllDevices = [];
-    let lastUpdatedAt = "";
 
-    function el(tag, className, text) {
-      const node = document.createElement(tag);
-      if (className) node.className = className;
-      if (text !== undefined && text !== null) node.textContent = String(text);
-      return node;
+    const $ = (id) => document.getElementById(id);
+    const el = (tag, cls, text) => {
+      const n = document.createElement(tag);
+      if (cls) n.className = cls;
+      if (text !== undefined && text !== null) n.textContent = String(text);
+      return n;
+    };
+
+    function shortHost(rawUrl) {
+      try { return new URL(rawUrl).host; } catch { return String(rawUrl || "").replace(/^https?:\/\//i, ""); }
     }
 
-    function setBusy(busy) {
-      isBusy = busy;
-      refreshBtn.disabled = busy || !isLoggedIn;
-      refreshBtn.textContent = busy ? "Lädt..." : "↻ Aktualisieren";
-    }
-
-    function showError(msg) {
-      if (!msg) {
-        errorBox.classList.add("hidden");
-        errorBox.textContent = "";
-      } else {
-        errorBox.textContent = msg;
-        errorBox.classList.remove("hidden");
+    function switchTab(next) {
+      activeTab = next;
+      $("pageTitle").textContent = PAGE_TITLES[next] || "ForgeBase";
+      $("monitorOnlyBtn").classList.toggle("hidden", next !== "monitor");
+      ["monitor", "orders", "config"].forEach((t) => {
+        const cap = t[0].toUpperCase() + t.slice(1);
+        $("panel" + cap).classList.toggle("hidden", t !== next);
+        $("tabBtn" + cap).classList.toggle("active", t === next);
+      });
+      if (next === "orders" && state.logged_in && window.orca) {
+        orca.postMessage({ type: "refresh_orders" });
+      }
+      if (next === "config") {
+        $("cfgUrl").value = state.config.server_url || "";
+        $("cfgUser").value = state.config.username || "";
       }
     }
 
-    function startPendingPoll() {
-      if (pollTimer !== null || !window.orca) return;
-      pollTimer = setInterval(() => {
-        orca.postMessage({ type: "poll" });
-      }, 120);
-    }
+    document.querySelectorAll(".nav-item").forEach((btn) => {
+      btn.addEventListener("click", () => switchTab(btn.dataset.tab));
+    });
 
-    function stopPendingPoll() {
-      if (pollTimer !== null) {
-        clearInterval(pollTimer);
-        pollTimer = null;
-      }
-    }
+    document.querySelectorAll("[data-mfilter]").forEach((btn) => {
+      btn.addEventListener("click", () => {
+        monitorFilter = btn.dataset.mfilter;
+        document.querySelectorAll("[data-mfilter]").forEach((b) => b.classList.toggle("active", b === btn));
+        renderMonitor();
+      });
+    });
 
-    function configureAutoRefresh(sec) {
-      if (autoTimer !== null) {
-        clearInterval(autoTimer);
-        autoTimer = null;
+    document.querySelectorAll("[data-ofilter]").forEach((btn) => {
+      btn.addEventListener("click", () => {
+        orderFilter = btn.dataset.ofilter;
+        document.querySelectorAll("[data-ofilter]").forEach((b) => b.classList.toggle("active", b === btn));
+        renderOrders();
+      });
+    });
+
+    $("orderSearch").addEventListener("input", renderOrders);
+
+    $("monitorOnlyBtn").addEventListener("click", () => {
+      const next = !state.config.monitor_only;
+      state.config.monitor_only = next;
+      $("monitorOnlyBtn").classList.toggle("on", next);
+      if (window.orca) {
+        orca.postMessage({ type: "save_prefs", monitor_only: next, auto_refresh_sec: Number($("autoRefreshSel").value || 0) });
       }
-      const intervalSec = Number(sec) || 0;
-      if (intervalSec > 0 && isLoggedIn && window.orca) {
+      renderMonitor();
+    });
+
+    $("autoRefreshSel").addEventListener("change", () => {
+      const sec = Number($("autoRefreshSel").value || 0);
+      state.config.auto_refresh_sec = sec;
+      if (window.orca) {
+        orca.postMessage({ type: "save_prefs", monitor_only: Boolean(state.config.monitor_only), auto_refresh_sec: sec });
+      }
+      scheduleAutoRefresh();
+    });
+
+    $("refreshBtn").addEventListener("click", () => {
+      if (!window.orca) return;
+      orca.postMessage({ type: activeTab === "orders" ? "refresh_orders" : "refresh" });
+    });
+
+    $("openOrdersPopupBtn").addEventListener("click", () => {
+      if (window.orca) orca.postMessage({ type: "open_orders_popup" });
+    });
+
+    $("openGcodeBtn").addEventListener("click", () => {
+      if (window.orca) orca.postMessage({ type: "open_gcode_assign" });
+    });
+
+    $("cfgSaveBtn").addEventListener("click", () => {
+      $("cfgError").classList.add("hidden");
+      $("cfgNotice").classList.add("hidden");
+      if (!window.orca) return;
+      orca.postMessage({
+        type: "save_settings",
+        server_url: $("cfgUrl").value.trim(),
+        username: $("cfgUser").value.trim(),
+        password: $("cfgPass").value,
+        monitor_only: Boolean(state.config.monitor_only),
+        auto_refresh_sec: Number($("autoRefreshSel").value || 0)
+      });
+      $("cfgPass").value = "";
+    });
+
+    $("cfgLogoutBtn").addEventListener("click", () => {
+      if (window.orca) orca.postMessage({ type: "logout" });
+    });
+
+    function scheduleAutoRefresh() {
+      if (autoTimer) { clearInterval(autoTimer); autoTimer = null; }
+      const sec = Number(state.config.auto_refresh_sec || 0);
+      if (sec > 0 && state.logged_in && window.orca) {
         autoTimer = setInterval(() => {
-          if (document.visibilityState === "visible" && !isBusy) {
-            triggerRefresh();
-          }
-        }, intervalSec * 1000);
+          orca.postMessage({ type: activeTab === "orders" ? "refresh_orders" : "refresh" });
+        }, sec * 1000);
       }
     }
 
-    function triggerRefresh() {
-      if (!window.orca || !isLoggedIn || isBusy) return;
-      setBusy(true);
-      startPendingPoll();
-      orca.postMessage({ type: "refresh" });
-    }
+    function renderActiveCard(d) {
+      const card = el("div", `p-card ${d.status_key || "ready"}`);
+      const head = el("div", "p-head");
+      const titleBox = el("div");
+      titleBox.appendChild(el("div", "p-name", d.name));
+      const subParts = [d.subtitle, d.technology, d.api_system].filter(Boolean).join(" · ");
+      if (subParts) titleBox.appendChild(el("div", "p-sub", subParts));
+      head.appendChild(titleBox);
 
-    function renderDevices(devices, updatedAt) {
-      const onlyMonitor = monitorOnlyEl.checked;
-      const visible = onlyMonitor ? devices.filter((d) => d.show_on_monitor) : devices;
+      const badges = el("div", "p-badges");
+      const stPill = el("span", `st-pill ${d.status_key || "ready"}`);
+      stPill.appendChild(el("span", "conn-dot"));
+      stPill.appendChild(document.createTextNode(d.status_label || "Bereit"));
+      badges.appendChild(stPill);
+      if (d.ip_address) {
+        const webHref = d.ip_address.startsWith("http") ? d.ip_address : `http://${d.ip_address}`;
+        const a = el("a", "webui-link", "WebUI ↗");
+        a.href = webHref;
+        a.target = "_blank";
+        badges.appendChild(a);
+      }
+      head.appendChild(badges);
+      card.appendChild(head);
 
-      const onlineCount = visible.filter((d) => d.status_key !== "offline").length;
-      const printingCount = visible.filter((d) => d.status_key === "printing").length;
+      if (d.job_name || d.progress_pct !== null) {
+        const jb = el("div", "job-box");
+        const jt = el("div", "job-top");
+        const jtw = el("div", "job-title-wrap");
+        jtw.appendChild(el("span", "job-name", d.job_name || "Aktiver Druckjob"));
+        if (d.matched_order && d.matched_order.order_number) {
+          const posTxt = d.matched_order.position_index
+            ? ` · Pos. ${String(d.matched_order.position_index).padStart(2, "0")}`
+            : "";
+          jtw.appendChild(el("span", "job-order-pill", `Auftrag ${d.matched_order.order_number}${posTxt}`));
+        }
+        jt.appendChild(jtw);
+        if (d.progress_pct !== null) jt.appendChild(el("span", "job-pct", `${d.progress_pct}%`));
+        jb.appendChild(jt);
+        if (d.progress_pct !== null) {
+          const tr = el("div", "prog-track");
+          const fl = el("div", "prog-fill");
+          fl.style.width = `${Math.min(100, Math.max(0, d.progress_pct))}%`;
+          tr.appendChild(fl);
+          jb.appendChild(tr);
+        }
+        const times = [
+          d.elapsed_label ? `Gedruckt: ${d.elapsed_label}` : "",
+          d.remaining_label ? `Rest: ${d.remaining_label}` : "",
+          d.total_label ? `Gesamt: ${d.total_label}` : ""
+        ].filter(Boolean).join(" · ");
+        if (times) jb.appendChild(el("div", "job-times", times));
+        card.appendChild(jb);
+      }
 
-      summaryChips.replaceChildren(
-        el("span", "chip", `FDM-Drucker: ${visible.length}${onlyMonitor && devices.length > visible.length ? ` / ${devices.length}` : ""}`),
-        el("span", "chip", `Online: ${onlineCount}`),
-        el("span", "chip", `Druckt: ${printingCount}`)
-      );
-      lastUpdatedEl.textContent = updatedAt ? `Stand: ${updatedAt}` : (isLoggedIn ? "Verbunden" : "Nicht verbunden");
+      const tempWrap = el("div");
+      tempWrap.appendChild(el("div", "sub-label", "Temperaturen"));
+      const tRow = el("div", "temp-row");
+      const exts = Array.isArray(d.extruders) && d.extruders.length > 0
+        ? d.extruders
+        : [{ label: "Düse", active: false, text: "-- / -- °C" }];
+      exts.forEach((ext) => {
+        const tb = el("div", `temp-box${ext.active ? " active" : ""}`);
+        const prefix = ext.active ? `${ext.label} ★` : ext.label;
+        tb.textContent = `${prefix}: ${ext.text}`;
+        tRow.appendChild(tb);
+      });
+      const bedBox = el("div", "temp-box");
+      bedBox.textContent = `Druckbett: ${d.bed_text || "-- / -- °C"}`;
+      tRow.appendChild(bedBox);
+      tempWrap.appendChild(tRow);
+      card.appendChild(tempWrap);
 
-      if (!isLoggedIn) {
-        const empty = el("div", "empty");
-        empty.appendChild(el("div", "", "Noch kein ForgeBase-Server verbunden."));
-        const setupBtn = el("button", "primary", "⚙ ForgeBase konfigurieren & anmelden");
-        setupBtn.type = "button";
-        setupBtn.addEventListener("click", () => {
-          if (window.orca) orca.postMessage({ type: "open_settings" });
+      if (Array.isArray(d.materials) && d.materials.length > 0) {
+        const filWrap = el("div");
+        filWrap.appendChild(el("div", "sub-label", "Geladene Filamente"));
+        const fRow = el("div", "fil-row");
+        d.materials.forEach((m) => {
+          const fp = el("span", "fil-pill");
+          const dot = el("span", "fil-dot");
+          dot.style.background = m.color_hex || "#64748b";
+          fp.appendChild(dot);
+          fp.appendChild(document.createTextNode(`K${m.head}: ${m.label}`));
+          fRow.appendChild(fp);
         });
-        empty.appendChild(setupBtn);
-        devicesContainer.replaceChildren(empty);
+        filWrap.appendChild(fRow);
+        card.appendChild(filWrap);
+      }
+
+      const foot = el("div", "p-foot");
+      foot.appendChild(el("span", "", d.ip_address || "—"));
+      foot.appendChild(el("span", d.show_on_monitor ? "mon-ok" : "", d.show_on_monitor ? "● Monitor aktiv" : "Monitor aus"));
+      card.appendChild(foot);
+      return card;
+    }
+
+    function renderOfflineCard(d) {
+      const card = el("div", "p-card offline");
+      const head = el("div", "p-head");
+      const tb = el("div");
+      tb.appendChild(el("div", "p-name", d.name));
+      const subParts = [d.subtitle, d.technology].filter(Boolean).join(" · ");
+      if (subParts) tb.appendChild(el("div", "p-sub", subParts));
+      head.appendChild(tb);
+      head.appendChild(el("span", "st-pill", "Offline"));
+      card.appendChild(head);
+
+      const tRow = el("div", "temp-row");
+      const b1 = el("div", "temp-box");
+      b1.appendChild(el("span", "temp-box-lbl", "Düse"));
+      b1.appendChild(document.createTextNode("-- °C"));
+      const b2 = el("div", "temp-box");
+      b2.appendChild(el("span", "temp-box-lbl", "Druckbett"));
+      b2.appendChild(document.createTextNode("-- °C"));
+      tRow.appendChild(b1);
+      tRow.appendChild(b2);
+      card.appendChild(tRow);
+
+      const foot = el("div", "p-foot");
+      foot.appendChild(el("span", "", [d.ip_address, d.api_system].filter(Boolean).join(" · ") || "—"));
+      foot.appendChild(el("span", "", d.show_on_monitor ? "Monitor aktiv" : ""));
+      card.appendChild(foot);
+      return card;
+    }
+
+    function renderMonitor() {
+      const allDevs = Array.isArray(state.devices) ? state.devices : [];
+      const visibleDevs = state.config.monitor_only ? allDevs.filter((d) => d.show_on_monitor) : allDevs;
+      const onlineDevs = visibleDevs.filter((d) => d.status_key !== "offline");
+      const offlineDevs = visibleDevs.filter((d) => d.status_key === "offline");
+      const printingCount = onlineDevs.filter((d) => d.status_key === "printing").length;
+
+      $("badgeMonitor").textContent = String(visibleDevs.length);
+      $("kpiTotal").textContent = `FDM-Drucker: ${visibleDevs.length} / ${allDevs.length}`;
+      $("kpiOnline").textContent = `Online: ${onlineDevs.length}`;
+      $("kpiPrinting").textContent = `● Druckt: ${printingCount}`;
+      $("kpiPrinting").classList.toggle("printing", printingCount > 0);
+      $("mfAll").textContent = `Alle (${visibleDevs.length})`;
+      $("mfActive").textContent = `Aktiv (${onlineDevs.length})`;
+      $("mfOffline").textContent = `Offline (${offlineDevs.length})`;
+
+      const wrap = $("monitorContent");
+      wrap.innerHTML = "";
+      if (!state.logged_in) {
+        const eb = el("div", "empty-box");
+        eb.innerHTML = "Noch nicht mit ForgeBase verbunden. Öffne links <strong>Konfiguration</strong>, um dich anzumelden.";
+        wrap.appendChild(eb);
+        return;
+      }
+      if (visibleDevs.length === 0) {
+        wrap.appendChild(el("div", "empty-box", "Keine FDM-Drucker für den aktuellen Filter gefunden."));
         return;
       }
 
-      if (visible.length === 0) {
-        const msg = onlyMonitor && devices.length > 0
-          ? "Keine FDM-Drucker mit aktivem Überwachungsmonitor-Haken gefunden. Deaktiviere 'Nur Monitor', um alle FDM-Drucker zu sehen."
-          : "Keine FDM-Drucker von ForgeBase erhalten.";
-        devicesContainer.replaceChildren(el("div", "empty", msg));
+      if (monitorFilter !== "offline" && onlineDevs.length > 0) {
+        wrap.appendChild(el("div", "sec-title", `AKTIV & ONLINE (${onlineDevs.length})`));
+        const st = el("div", "active-stack");
+        onlineDevs.forEach((d) => st.appendChild(renderActiveCard(d)));
+        wrap.appendChild(st);
+      }
+      if (monitorFilter !== "active" && offlineDevs.length > 0) {
+        const title = el("div", "sec-title", `OFFLINE (${offlineDevs.length})`);
+        title.style.marginTop = "16px";
+        wrap.appendChild(title);
+        const grid = el("div", "offline-grid");
+        offlineDevs.forEach((d) => grid.appendChild(renderOfflineCard(d)));
+        wrap.appendChild(grid);
+      }
+    }
+
+    function renderOrders() {
+      const list = Array.isArray(state.orders) ? state.orders : [];
+      $("badgeOrders").textContent = String(list.length);
+      const q = ($("orderSearch").value || "").trim().toLowerCase();
+      const filtered = list.filter((o) => {
+        if (orderFilter !== "all" && String(o.status || "open").toLowerCase() !== orderFilter) return false;
+        if (!q) return true;
+        const hay = `${o.order_number || ""} ${o.title || ""} ${o.customer_name || ""} ${o.material_label || ""}`.toLowerCase();
+        return hay.includes(q);
+      });
+
+      const wrap = $("ordersContent");
+      wrap.innerHTML = "";
+      if (!state.logged_in) {
+        wrap.appendChild(el("div", "empty-box", "Bitte zuerst links unter Konfiguration bei ForgeBase anmelden."));
         return;
       }
-
-      const grid = el("div", "grid");
-      for (const d of visible) {
-        const card = el("article", `card status-${d.status_key}`);
-
-        const head = el("div", "card-head");
-        const titleWrap = el("div");
-        titleWrap.appendChild(el("div", "card-title", d.name));
-        const subText = [d.subtitle, d.technology || d.category].filter(Boolean).join(" · ");
-        if (subText) titleWrap.appendChild(el("div", "card-sub", subText));
-        head.appendChild(titleWrap);
-        head.appendChild(el("span", `badge ${d.status_key}`, d.status_label));
+      if (filtered.length === 0) {
+        wrap.appendChild(el("div", "empty-box", "Keine passenden offenen/aktiven 3D-Druck-Aufträge gefunden."));
+        return;
+      }
+      const grid = el("div", "orders-grid");
+      filtered.forEach((o) => {
+        const card = el("div", `o-card${o.status === "active" ? " active" : ""}`);
+        const head = el("div", "o-head");
+        const left = el("div");
+        left.appendChild(el("div", "o-num", o.order_number || `#${o.id}`));
+        left.appendChild(el("div", "o-title", o.title || "Ohne Titel"));
+        head.appendChild(left);
+        head.appendChild(el("span", `st-pill ${o.status === "active" ? "printing" : "ready"}`, o.status_label || o.status));
         card.appendChild(head);
 
-        if (d.job_name || d.progress_pct !== null) {
-          const jobBox = el("div", "job-box");
-          const topRow = el("div", "job-row");
-          topRow.appendChild(el("span", "job-name", d.job_name || "Aktiver Druckauftrag"));
-          if (d.progress_pct !== null) {
-            topRow.appendChild(el("strong", "", `${d.progress_pct}%`));
-          }
-          jobBox.appendChild(topRow);
-          if (d.matched_order && d.matched_order.order_number) {
-            const moRow = el("div", "job-row");
-            const posTxt = d.matched_order.position_index
-              ? ` · Pos. ${String(d.matched_order.position_index).padStart(2, "0")}`
-              : "";
-            const badge = el("span", "mat-pill", `Auftrag ${d.matched_order.order_number}${posTxt}`);
-            badge.style.background = "rgba(37, 99, 235, 0.18)";
-            badge.style.borderColor = "rgba(59, 130, 246, 0.45)";
-            badge.style.color = "#60a5fa";
-            badge.style.fontWeight = "700";
-            moRow.appendChild(badge);
-            jobBox.appendChild(moRow);
-          }
-          if (d.progress_pct !== null) {
-            const track = el("div", "progress-track");
-            const fill = el("div", "progress-fill");
-            fill.style.width = `${Math.min(100, Math.max(0, d.progress_pct))}%`;
-            track.appendChild(fill);
-            jobBox.appendChild(track);
-          }
-          const times = [
-            d.elapsed_label ? `Gedruckt: ${d.elapsed_label}` : "",
-            d.remaining_label ? `Rest: ${d.remaining_label}` : "",
-            d.total_label ? `Gesamt: ${d.total_label}` : ""
-          ].filter(Boolean).join(" · ");
-          if (times) {
-            const timeRow = el("div", "job-row");
-            timeRow.appendChild(el("span", "hint", times));
-            jobBox.appendChild(timeRow);
-          }
-          card.appendChild(jobBox);
-        }
-
-        const metrics = el("div", "metrics");
-        const extMetric = el("div", "metric");
-        extMetric.appendChild(el("div", "metric-label", "Düse / Extruder"));
-        if (d.extruders && d.extruders.length > 0) {
-          for (const ext of d.extruders) {
-            const prefix = ext.active ? `${ext.label} ★` : ext.label;
-            extMetric.appendChild(el("div", "metric-val", `${prefix}: ${ext.text}`));
-          }
-        } else {
-          extMetric.appendChild(el("div", "metric-val", "-- / -- °C"));
-        }
-        metrics.appendChild(extMetric);
-
-        const bedMetric = el("div", "metric");
-        bedMetric.appendChild(el("div", "metric-label", "Druckbett"));
-        bedMetric.appendChild(el("div", "metric-val", d.bed_text || "-- / -- °C"));
-        metrics.appendChild(bedMetric);
-        card.appendChild(metrics);
-
-        if (d.materials && d.materials.length > 0) {
-          const mats = el("div", "materials");
-          for (const m of d.materials) {
-            const pill = el("span", "mat-pill");
-            if (m.color_hex) {
-              const sw = el("span", "swatch");
-              sw.style.backgroundColor = m.color_hex;
-              pill.appendChild(sw);
-            }
-            const headTag = d.toolheads_count > 1 ? `K${m.head}: ` : "";
-            pill.appendChild(document.createTextNode(`${headTag}${m.label}`));
-            mats.appendChild(pill);
-          }
-          card.appendChild(mats);
-        }
-
-        const foot = el("div", "card-foot");
-        foot.appendChild(el("span", "", [d.ip_address || "Keine IP", d.api_system].filter(Boolean).join(" · ")));
-        foot.appendChild(el("span", "", d.show_on_monitor ? "Monitor aktiv" : "Nur Geräteliste"));
-        card.appendChild(foot);
-
-        if (d.telemetry_error) {
-          card.appendChild(el("div", "hint", `Hinweis: ${d.telemetry_error}`));
-        }
-
+        const meta = el("div", "o-meta");
+        if (o.customer_name) meta.appendChild(el("span", "", `Kunde: ${o.customer_name}`));
+        if (o.positions_count) meta.appendChild(el("span", "", `${o.positions_count} Pos.`));
+        if (o.material_label) meta.appendChild(el("span", "", o.material_label));
+        if (o.due_label) meta.appendChild(el("span", "", `Fällig: ${o.due_label}`));
+        if (o.hours_label) meta.appendChild(el("span", "", `⏱ ${o.hours_label}`));
+        if (o.grams_label) meta.appendChild(el("span", "", `⚖ ${o.grams_label}`));
+        card.appendChild(meta);
         grid.appendChild(card);
-      }
-      devicesContainer.replaceChildren(grid);
+      });
+      wrap.appendChild(grid);
     }
 
-    function applyState(payload) {
-      if (!payload) return;
-
-      if (payload.config) {
-        monitorOnlyEl.checked = Boolean(payload.config.monitor_only);
-        autoRefreshEl.value = String(payload.config.auto_refresh_sec ?? 10);
+    function applyState(msg) {
+      if (!msg || typeof msg !== "object") return;
+      if (msg.type === "settings_state") {
+        if (msg.config) state.config = { ...state.config, ...msg.config };
+        state.logged_in = Boolean(msg.logged_in);
+        if (msg.error) { $("cfgError").textContent = msg.error; $("cfgError").classList.remove("hidden"); }
+        else $("cfgError").classList.add("hidden");
+        if (msg.notice) { $("cfgNotice").textContent = msg.notice; $("cfgNotice").classList.remove("hidden"); }
+        else $("cfgNotice").classList.add("hidden");
+        updateChrome();
+        scheduleAutoRefresh();
+        return;
       }
-
-      isLoggedIn = Boolean(payload.logged_in);
-      connPill.classList.toggle("connected", isLoggedIn);
-      connText.textContent = isLoggedIn
-        ? `Verbunden · ${payload.config?.server_url || ""} (${payload.config?.username || "Benutzer"})`
-        : "Nicht verbunden";
-
-      if (Array.isArray(payload.devices)) {
-        lastAllDevices = payload.devices;
+      if (msg.type === "orders_state") {
+        if (Array.isArray(msg.orders)) state.orders = msg.orders;
+        renderOrders();
+        return;
       }
-      if (payload.updated_at !== undefined) {
-        lastUpdatedAt = payload.updated_at || "";
-      }
+      if (msg.type !== "state") return;
+      state.logged_in = Boolean(msg.logged_in);
+      if (msg.config) state.config = { ...state.config, ...msg.config };
+      if (Array.isArray(msg.devices)) state.devices = msg.devices;
+      if (Array.isArray(msg.orders)) state.orders = msg.orders;
+      if (msg.updated_at !== undefined) state.updated_at = msg.updated_at;
+      state.error = msg.error || "";
+      state.busy = Boolean(msg.busy);
+      updateChrome();
+      renderMonitor();
+      renderOrders();
+      scheduleAutoRefresh();
+    }
 
-      showError(payload.error || "");
-      setBusy(Boolean(payload.busy));
-      if (payload.busy) {
-        startPendingPoll();
+    function updateChrome() {
+      const card = $("connCard");
+      card.classList.toggle("disconnected", !state.logged_in);
+      $("connStatusText").textContent = state.logged_in ? "Verbunden" : "Nicht verbunden";
+      $("connHostText").textContent = state.logged_in
+        ? `${shortHost(state.config.server_url)}${state.config.username ? ` (${state.config.username})` : ""}`
+        : "Bitte anmelden";
+      $("monitorOnlyBtn").classList.toggle("on", Boolean(state.config.monitor_only));
+      $("autoRefreshSel").value = String(state.config.auto_refresh_sec ?? 10);
+      $("standLbl").textContent = state.updated_at ? `Stand: ${state.updated_at}` : "Stand: --:--:--";
+      if (state.error) {
+        $("globalError").textContent = state.error;
+        $("globalError").classList.remove("hidden");
       } else {
-        stopPendingPoll();
+        $("globalError").classList.add("hidden");
       }
-
-      renderDevices(lastAllDevices, lastUpdatedAt);
-      configureAutoRefresh(autoRefreshEl.value);
     }
 
-    if (window.orca) {
-      orca.onMessage((msg) => {
-        if (!msg || !msg.type) return;
-        if (msg.type === "state") {
-          applyState(msg);
-        }
-      });
-
-      refreshBtn.addEventListener("click", () => {
-        triggerRefresh();
-      });
-
-      ordersBtn.addEventListener("click", () => {
-        orca.postMessage({ type: "open_orders_popup" });
-      });
-
-      settingsBtn.addEventListener("click", () => {
-        orca.postMessage({ type: "open_settings" });
-      });
-
-      monitorOnlyEl.addEventListener("change", () => {
-        orca.postMessage({
-          type: "save_prefs",
-          monitor_only: monitorOnlyEl.checked,
-          auto_refresh_sec: Number(autoRefreshEl.value) || 0,
-        });
-        renderDevices(lastAllDevices, lastUpdatedAt);
-      });
-
-      autoRefreshEl.addEventListener("change", () => {
-        const sec = Number(autoRefreshEl.value) || 0;
-        orca.postMessage({
-          type: "save_prefs",
-          monitor_only: monitorOnlyEl.checked,
-          auto_refresh_sec: sec,
-        });
-        configureAutoRefresh(sec);
-      });
-
+    if (window.orca && typeof orca.onMessage === "function") {
+      orca.onMessage(applyState);
+      setInterval(() => orca.postMessage({ type: "poll" }), 350);
       orca.postMessage({ type: "ready" });
     }
   </script>
 </body>
 </html>
-""".replace("__COMMON_CSS__", COMMON_CSS)
+"""
 
 
 ORDERS_VIEW_TEMPLATE = r"""<!doctype html>
@@ -1854,7 +2507,13 @@ GCODE_ASSIGN_WINDOW_HTML = """<!doctype html>
 </head>
 <body>
   <header>
-    <h1>⚡ ForgeBase · G-Code einem Auftrag zuordnen</h1>
+    <div style="display:flex;align-items:center;justify-content:space-between;gap:8px;flex-wrap:wrap;">
+      <h1>⚡ ForgeBase · G-Code einem Auftrag zuordnen</h1>
+      <label style="margin:0;padding:4px 10px;border-radius:8px;border:1px solid rgba(148,163,184,0.3);background:#0f172a;color:#cbd5e1;font-size:11px;font-weight:600;cursor:pointer;">
+        Datei wählen (.gcode)
+        <input id="manualFileInput" type="file" accept=".gcode,.gco,.bgcode,.3mf" style="display:none;" />
+      </label>
+    </div>
     <div id="fileMeta" class="meta">Lade G-Code-Infos…</div>
   </header>
   <main>
@@ -1866,9 +2525,15 @@ GCODE_ASSIGN_WINDOW_HTML = """<!doctype html>
       <label for="posSelect">Position im Auftrag</label>
       <select id="posSelect"></select>
     </div>
-    <div>
-      <label for="noteInput">Notiz (optional)</label>
-      <input id="noteInput" type="text" placeholder="z. B. Platte 1, 0.2mm PLA Schwarz…" />
+    <div style="display:grid;grid-template-columns:1fr 1fr;gap:8px;">
+      <div>
+        <label for="filenameInput">G-Code Dateiname in ForgeBase</label>
+        <input id="filenameInput" type="text" placeholder="druckjob.gcode" />
+      </div>
+      <div>
+        <label for="noteInput">Notiz (optional)</label>
+        <input id="noteInput" type="text" placeholder="z. B. Platte 1, 0.2mm PLA Schwarz…" />
+      </div>
     </div>
     <div id="statusMsg" class="status-msg">Lade Aufträge aus ForgeBase…</div>
   </main>
@@ -1886,10 +2551,29 @@ GCODE_ASSIGN_WINDOW_HTML = """<!doctype html>
   const searchInput = document.getElementById("searchInput");
   const ordersListEl = document.getElementById("ordersList");
   const posSelect = document.getElementById("posSelect");
+  const filenameInput = document.getElementById("filenameInput");
   const noteInput = document.getElementById("noteInput");
   const statusMsg = document.getElementById("statusMsg");
   const skipBtn = document.getElementById("skipBtn");
   const sendBtn = document.getElementById("sendBtn");
+  const manualFileInput = document.getElementById("manualFileInput");
+
+  if (manualFileInput) {
+    manualFileInput.addEventListener("change", (ev) => {
+      const f = ev.target.files && ev.target.files[0];
+      if (!f) return;
+      const reader = new FileReader();
+      reader.onload = () => {
+        const res = String(reader.result || "");
+        const b64 = res.includes(",") ? res.split(",", 2)[1] : "";
+        if (b64 && window.orca) {
+          orca.postMessage({ type: "set_manual_gcode", filename: f.name, content_b64: b64 });
+        }
+      };
+      reader.readAsDataURL(f);
+      ev.target.value = "";
+    });
+  }
 
   function fmtSize(bytes) {
     const b = Number(bytes || 0);
@@ -1986,6 +2670,7 @@ GCODE_ASSIGN_WINDOW_HTML = """<!doctype html>
       type: "upload_gcode",
       order_id: selectedOrderId,
       position_id: posSelect.value || "",
+      filename: (filenameInput && filenameInput.value ? filenameInput.value : "").trim(),
       notes: (noteInput.value || "").trim()
     });
   });
@@ -2005,12 +2690,25 @@ GCODE_ASSIGN_WINDOW_HTML = """<!doctype html>
             fileMetaEl.appendChild(s);
           };
           addPill(f.filename || "druckjob.gcode");
+          if (filenameInput && !filenameInput.value && f.filename) {
+            filenameInput.value = f.filename;
+          }
           addPill(fmtSize(f.size));
           if (f.meta && f.meta.print_time) addPill("⏱ " + f.meta.print_time);
           if (f.meta && f.meta.weight_g) addPill("⚖ " + f.meta.weight_g + " g");
           if (f.meta && f.meta.printer_model) addPill(f.meta.printer_model);
         } else {
-          fileMetaEl.textContent = "Kein geslicter G-Code im Zwischenspeicher. Bitte zuerst slicen.";
+          const diag = msg.diag || {};
+          const diagParts = [];
+          diagParts.push("Pipeline: " + (diag.slicing_cap_registered ? "aktiv" : "nicht verfügbar"));
+          if (diag.last_step_seen) diagParts.push("Step: " + diag.last_step_seen);
+          if (diag.last_lifecycle_event) diagParts.push("Event: " + diag.last_lifecycle_event);
+          if (diag.last_ctx_info) diagParts.push(diag.last_ctx_info);
+          if (diag.last_capture_error) diagParts.push("Fehler: " + diag.last_capture_error);
+          fileMetaEl.textContent =
+            "Kein geslicter G-Code erfasst — wähle oben rechts eine Datei oder slice neu. (" +
+            diagParts.join(" · ") +
+            ")";
         }
         if (Array.isArray(msg.orders)) {
           allOrders = msg.orders;
@@ -2106,10 +2804,12 @@ class ForgeBasePage(orca.pages.PagesPluginCapabilityBase):
             self._gcode_win = None
 
     def _try_open_pending_gcode_popup(self) -> bool:
-        """Open the G-Code assignment popup if a freshly sliced G-Code is waiting (UI-thread safe)."""
+        """Open the G-Code assignment popup if a freshly sliced/uploaded G-Code is waiting (UI-thread safe)."""
         with _CAPTURED_GCODE_LOCK:
-            if not _CAPTURED_GCODE or _CAPTURED_GCODE.get("prompted"):
-                return False
+            has_pending = bool(_CAPTURED_GCODE and not _CAPTURED_GCODE.get("prompted"))
+            force_popup = bool(getattr(self, "_force_gcode_popup", False))
+        if not has_pending and not force_popup:
+            return False
         cfg = self._read_cfg()
         if not (cfg.get("server_url") and cfg.get("access_token")):
             return False
@@ -2118,27 +2818,38 @@ class ForgeBasePage(orca.pages.PagesPluginCapabilityBase):
         except Exception:
             opened = False
         if opened:
+            self._force_gcode_popup = False
             with _CAPTURED_GCODE_LOCK:
                 if _CAPTURED_GCODE:
                     _CAPTURED_GCODE["prompted"] = True
         return opened
 
     def on_lifecycle_event(self, event, ctx=None):
-        """Automatically open the G-Code -> Order assignment popup after slicing/export finishes."""
+        """Automatically open the G-Code -> Order assignment popup after slicing, export or upload finishes."""
         self._ensure_state()
+        _GCODE_DIAG["last_lifecycle_event"] = str(event)
+        _try_capture_gcode_from_lifecycle_ctx(ctx)
         evt_enum = getattr(orca, "LifecycleEvent", None)
         if evt_enum is None:
             return
+        upload_finished = getattr(evt_enum, "UploadFinished", None)
         finish_events = tuple(
             ev
             for ev in (
                 getattr(evt_enum, "GCodeExportFinished", None),
                 getattr(evt_enum, "SlicingJobComplete", None),
+                upload_finished,
             )
             if ev is not None
         )
         if event not in finish_events:
             return
+        # Bei UploadFinished das Popup auf jeden Fall anbieten (auch wenn vorher schon geslict wurde)
+        if event == upload_finished:
+            with _CAPTURED_GCODE_LOCK:
+                if _CAPTURED_GCODE:
+                    _CAPTURED_GCODE["prompted"] = False
+            self._force_gcode_popup = True
         call_after = getattr(getattr(orca, "host", None), "ui", None)
         call_after_fn = getattr(call_after, "call_after", None) if call_after is not None else None
         if callable(call_after_fn):
@@ -2147,7 +2858,6 @@ class ForgeBasePage(orca.pages.PagesPluginCapabilityBase):
                 return
             except Exception:
                 pass
-        # Fallback: direkt versuchen; falls Worker-Thread blockiert, übernimmt der nächste UI-Poll-Tick
         self._try_open_pending_gcode_popup()
 
     def _read_cfg(self) -> dict:
@@ -2208,6 +2918,7 @@ class ForgeBasePage(orca.pages.PagesPluginCapabilityBase):
             "logged_in": logged_in,
             "config": self._public_cfg(cfg),
             "devices": self._cached_devices if devices is None else devices,
+            "orders": list(self._cached_orders or []),
             "updated_at": self._cached_updated_at if updated_at is None else updated_at,
             "error": error,
             "busy": busy,
@@ -2807,12 +3518,24 @@ class ForgeBasePage(orca.pages.PagesPluginCapabilityBase):
                     drained = self._pending.pop(-1)
                     self._pending.clear()
                 still_busy = self._worker_busy
+            drained_orders = None
+            with self._orders_lock:
+                if self._orders_pending:
+                    drained_orders = self._orders_pending.pop(-1)
+                    self._orders_pending.clear()
+            drained_settings = None
+            with self._settings_lock:
+                if self._settings_pending:
+                    drained_settings = self._settings_pending.pop(-1)
+                    self._settings_pending.clear()
+            if drained_settings is not None:
+                self.post_message(self._apply_settings_outcome(drained_settings))
+            if drained_orders is not None:
+                self.post_message(self._apply_orders_outcome(drained_orders))
             if drained is not None:
                 self.post_message(self._apply_worker_outcome(drained))
-            elif not still_busy:
+            elif drained_orders is None and drained_settings is None and not still_busy:
                 self.post_message(self._build_state_payload(self._read_cfg(), busy=False))
-            else:
-                self.post_message({"type": "noop"})
             return
 
         if msg_type == "ready":
@@ -2826,6 +3549,22 @@ class ForgeBasePage(orca.pages.PagesPluginCapabilityBase):
                 )
             else:
                 self.post_message(self._build_state_payload(cfg, busy=self._worker_busy))
+            if has_session and not self._cached_orders and not self._orders_busy:
+                self._start_orders_worker(cfg)
+            return
+
+        if msg_type == "refresh_orders":
+            cfg = self._read_cfg()
+            if cfg.get("server_url") and cfg.get("access_token"):
+                self._start_orders_worker(cfg)
+            return
+
+        if msg_type == "open_gcode_assign":
+            self.open_gcode_assign_window()
+            return
+
+        if msg_type in ("save_settings", "logout"):
+            self.handle_settings_message(data)
             return
 
         if msg_type == "open_orders_popup":
@@ -2858,6 +3597,16 @@ class ForgeBasePage(orca.pages.PagesPluginCapabilityBase):
     def open_gcode_assign_window(self):
         """Open the native Orca popup to assign the freshly sliced G-Code to a ForgeBase order."""
         self._ensure_state()
+        # Auf dem UI-Thread den echten Projekt-/Modellnamen aus orca.host nachauflösen,
+        # falls im Worker-Thread nur der Fallback-Name (OrcaSlicer_...) erzeugt werden konnte.
+        with _CAPTURED_GCODE_LOCK:
+            if _CAPTURED_GCODE and str(_CAPTURED_GCODE.get("filename") or "").startswith("OrcaSlicer_"):
+                input_base = _extract_orca_input_base_name()
+                if input_base:
+                    _CAPTURED_GCODE["filename"] = _build_orca_formatted_filename(
+                        input_base,
+                        _CAPTURED_GCODE.get("bytes") or b"",
+                    )
         old = getattr(self, "_gcode_win", None)
         if old is not None:
             try:
@@ -2919,6 +3668,7 @@ class ForgeBasePage(orca.pages.PagesPluginCapabilityBase):
             payload = {
                 "type": "gcode_state",
                 "file": self._get_captured_file_summary(),
+                "diag": dict(_GCODE_DIAG),
                 "orders": filtered,
                 "busy": False,
                 "error": "",
@@ -2927,6 +3677,7 @@ class ForgeBasePage(orca.pages.PagesPluginCapabilityBase):
             payload = {
                 "type": "gcode_state",
                 "file": self._get_captured_file_summary(),
+                "diag": dict(_GCODE_DIAG),
                 "orders": [],
                 "busy": False,
                 "error": str(exc),
@@ -2935,19 +3686,22 @@ class ForgeBasePage(orca.pages.PagesPluginCapabilityBase):
             self._gcode_pending.append(payload)
             self._gcode_busy = False
 
-    def _worker_upload_gcode(self, cfg: dict, order_id: int, position_id: str, notes: str):
+    def _worker_upload_gcode(self, cfg: dict, order_id: int, position_id: str, notes: str, custom_filename: str = ""):
         try:
             with _CAPTURED_GCODE_LOCK:
                 cap = dict(_CAPTURED_GCODE) if _CAPTURED_GCODE else None
             if not cap or not cap.get("bytes"):
                 raise ForgeBaseApiError("Kein geslicter G-Code im Zwischenspeicher vorhanden.")
+            upload_name = str(custom_filename or cap["filename"] or "druckjob.gcode").strip()
+            if not upload_name.lower().endswith((".gcode", ".gco", ".bgcode", ".3mf")):
+                upload_name += ".gcode"
             base = normalize_server_url(cfg.get("server_url") or "")
             token = str(cfg.get("access_token") or "")
             res = http_multipart_upload(
                 f"{base}/api/orders/{int(order_id)}/files",
                 token=token,
                 file_bytes=cap["bytes"],
-                filename=cap["filename"],
+                filename=upload_name,
                 fields={"position_id": position_id or "", "notes": notes or ""},
                 timeout=90.0,
             )
@@ -3020,9 +3774,40 @@ class ForgeBasePage(orca.pages.PagesPluginCapabilityBase):
             ).start()
             return
 
+        if msg_type == "set_manual_gcode":
+            b64 = str(data.get("content_b64") or "")
+            fname = str(data.get("filename") or "druckjob.gcode")
+            try:
+                raw_bytes = base64.b64decode(b64)
+                if store_captured_gcode_bytes(raw_bytes, fname):
+                    with _CAPTURED_GCODE_LOCK:
+                        if _CAPTURED_GCODE:
+                            _CAPTURED_GCODE["prompted"] = True
+                    self._push_gcode_state(
+                        {
+                            "type": "gcode_state",
+                            "file": self._get_captured_file_summary(),
+                            "diag": dict(_GCODE_DIAG),
+                            "busy": False,
+                            "error": "",
+                        }
+                    )
+            except Exception as exc:
+                self._push_gcode_state(
+                    {
+                        "type": "gcode_state",
+                        "file": self._get_captured_file_summary(),
+                        "diag": dict(_GCODE_DIAG),
+                        "busy": False,
+                        "error": f"Datei konnte nicht gelesen werden: {exc}",
+                    }
+                )
+            return
+
         if msg_type == "upload_gcode":
             order_id = data.get("order_id")
             position_id = str(data.get("position_id") or "").strip()
+            custom_filename = str(data.get("filename") or "").strip()
             notes = str(data.get("notes") or "").strip()
             if not order_id:
                 return
@@ -3032,7 +3817,7 @@ class ForgeBasePage(orca.pages.PagesPluginCapabilityBase):
                 self._gcode_busy = True
             threading.Thread(
                 target=self._worker_upload_gcode,
-                args=(cfg, int(order_id), position_id, notes),
+                args=(cfg, int(order_id), position_id, notes, custom_filename),
                 daemon=True,
             ).start()
 
@@ -3126,13 +3911,16 @@ if hasattr(orca, "slicing") and hasattr(orca.slicing, "SlicingPipelineCapability
             return "ForgeBase G-Code Erfassung"
 
         def execute(self, ctx):
+            step_val = getattr(ctx, "step", None)
+            _GCODE_DIAG["last_step_seen"] = str(step_val)
             step_enum = getattr(orca.slicing, "Step", None)
             target_step = getattr(step_enum, "psGCodePostProcess", None) if step_enum is not None else None
-            if target_step is not None and getattr(ctx, "step", None) != target_step:
+            if target_step is not None and step_val != target_step:
                 return orca.ExecutionResult.success()
             gcode_path = getattr(ctx, "gcode_path", None) or getattr(ctx, "gcom_path", None)
+            output_name = str(getattr(ctx, "output_name", "") or "")
             if gcode_path:
-                store_captured_gcode(str(gcode_path))
+                store_captured_gcode(str(gcode_path), output_name=output_name)
             return orca.ExecutionResult.success()
 else:
     ForgeBaseGCodeAssignCapability = None
@@ -3143,14 +3931,17 @@ class ForgeBasePlugin(orca.base):
     def register_capabilities(self):
         if hasattr(orca, "request_permissions"):
             try:
-                orca.request_permissions(threading=True, filesystem=["gcode_dir"])
+                orca.request_permissions(threading=True, filesystem=True)
             except TypeError:
-                orca.request_permissions(threading=True)
+                try:
+                    orca.request_permissions(threading=True, filesystem=["gcode_dir"])
+                except TypeError:
+                    orca.request_permissions(threading=True)
         orca.register_capability(ForgeBasePage)
-        orca.register_capability(ForgeBaseOrdersPage)
         orca.register_capability(ForgeBaseOrdersScript)
         orca.register_capability(ForgeBaseSettingsScript)
         orca.register_capability(ForgeBaseStatusScript)
         orca.register_capability(ForgeBaseSendGCodeScript)
         if ForgeBaseGCodeAssignCapability is not None:
+            _GCODE_DIAG["slicing_cap_registered"] = True
             orca.register_capability(ForgeBaseGCodeAssignCapability)
