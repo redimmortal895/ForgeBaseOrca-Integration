@@ -6,7 +6,7 @@
 # name = "ForgeBase Integration"
 # description = "FDM-Überwachungsmonitor, Aufträge-Tab mit Popup, G-Code-Auftragszuordnung beim Slicen sowie getrenntes Login-/Einstellungsfenster für ForgeBase."
 # author = "redimmortal895"
-# version = "0.7.1"
+# version = "0.7.2"
 # ///
 
 import base64
@@ -1279,6 +1279,17 @@ MONITOR_PAGE_HTML = r"""<!doctype html>
       max-width: 560px; background: var(--surface); border: 1px solid var(--border);
       border-radius: 16px; padding: 18px 20px; display: flex; flex-direction: column; gap: 12px;
     }
+    .cfg-head {
+      display: flex; align-items: center; justify-content: space-between; gap: 10px; flex-wrap: wrap;
+    }
+    .cfg-pill {
+      display: inline-flex; align-items: center; gap: 6px; padding: 4px 10px; border-radius: 999px;
+      font-size: 11px; font-weight: 700; border: 1px solid var(--border);
+      background: var(--surface-3); color: var(--muted);
+    }
+    .cfg-pill.connected {
+      background: var(--green-soft); border-color: rgba(52, 211, 153, 0.4); color: var(--green);
+    }
     .cfg-field label { display: block; font-size: 11px; font-weight: 600; color: #cbd5e1; margin-bottom: 5px; }
     .cfg-field input, .cfg-field select {
       width: 100%; padding: 8px 11px; border-radius: 10px;
@@ -1286,6 +1297,11 @@ MONITOR_PAGE_HTML = r"""<!doctype html>
     }
     .cfg-field input:focus { border-color: var(--blue); }
     .cfg-actions { display: flex; flex-wrap: wrap; gap: 8px; padding-top: 4px; }
+    .ctrl-btn:disabled { opacity: 0.55; cursor: not-allowed; }
+    .ctrl-btn.danger {
+      background: var(--red-soft); border-color: rgba(244, 63, 94, 0.45); color: var(--red);
+    }
+    .ctrl-btn.danger:hover:not(:disabled) { background: rgba(244, 63, 94, 0.24); }
 
     .banner {
       padding: 10px 14px; border-radius: 12px; font-size: 12px; font-weight: 600;
@@ -1410,30 +1426,34 @@ MONITOR_PAGE_HTML = r"""<!doctype html>
 
         <!-- SUB-TAB 3: KONFIGURATION -->
         <section id="panelConfig" class="hidden">
-          <div class="cfg-card">
-            <div style="font-size:15px;font-weight:800;">ForgeBase Verbindung &amp; Login</div>
+          <form id="cfgForm" class="cfg-card">
+            <div class="cfg-head">
+              <div style="font-size:15px;font-weight:800;">ForgeBase Verbindung &amp; Login</div>
+              <span id="cfgStatusPill" class="cfg-pill">Nicht verbunden</span>
+            </div>
             <div style="font-size:12px;color:var(--muted);">
               Das Passwort wird nur einmalig zum Abrufen eines sicheren Login-Tokens verwendet und nicht gespeichert.
+              Zum Wechseln der Installation oder des Benutzers einfach URL/Benutzername anpassen, Passwort eingeben und verbinden.
             </div>
             <div id="cfgNotice" class="banner ok hidden"></div>
             <div id="cfgError" class="banner err hidden"></div>
             <div class="cfg-field">
               <label for="cfgUrl">ForgeBase Server-URL</label>
-              <input id="cfgUrl" type="text" placeholder="http://192.168.178.5:90" />
+              <input id="cfgUrl" type="text" placeholder="http://192.168.178.5:90" autocomplete="off" />
             </div>
             <div class="cfg-field">
               <label for="cfgUser">Benutzername</label>
-              <input id="cfgUser" type="text" placeholder="admin" />
+              <input id="cfgUser" type="text" placeholder="admin" autocomplete="username" />
             </div>
             <div class="cfg-field">
-              <label for="cfgPass">Passwort (bei bereits bestehendem Login optional)</label>
-              <input id="cfgPass" type="password" placeholder="••••••••" />
+              <label id="cfgPassLabel" for="cfgPass">Passwort (bei bestehendem Login optional)</label>
+              <input id="cfgPass" type="password" placeholder="••••••••" autocomplete="current-password" />
             </div>
             <div class="cfg-actions">
-              <button id="cfgSaveBtn" type="button" class="ctrl-btn primary">Anmelden &amp; Speichern</button>
-              <button id="cfgLogoutBtn" type="button" class="ctrl-btn">Abmelden</button>
+              <button id="cfgSaveBtn" type="submit" class="ctrl-btn primary">Anmelden &amp; Speichern</button>
+              <button id="cfgLogoutBtn" type="button" class="ctrl-btn danger hidden">Abmelden</button>
             </div>
-          </div>
+          </form>
         </section>
       </div>
     </main>
@@ -1458,6 +1478,10 @@ MONITOR_PAGE_HTML = r"""<!doctype html>
       busy: false
     };
     let autoTimer = null;
+    let lastAutoKey = "";
+    let settingsBusy = false;
+    let cfgDirty = false;
+    let cfgInitialized = false;
 
     const $ = (id) => document.getElementById(id);
     const el = (tag, cls, text) => {
@@ -1469,6 +1493,58 @@ MONITOR_PAGE_HTML = r"""<!doctype html>
 
     function shortHost(rawUrl) {
       try { return new URL(rawUrl).host; } catch { return String(rawUrl || "").replace(/^https?:\/\//i, ""); }
+    }
+
+    function normalizeUrlLoose(raw) {
+      let s = String(raw || "").trim();
+      if (!s) return "";
+      if (!/^https?:\/\//i.test(s)) s = "http://" + s;
+      return s.replace(/\/+$/, "").replace(/\/api$/i, "").toLowerCase();
+    }
+
+    function isConfigSwitching() {
+      if (!state.logged_in) return false;
+      const curUrl = normalizeUrlLoose(state.config.server_url || "");
+      const typedUrl = normalizeUrlLoose($("cfgUrl").value || "");
+      const curUser = String(state.config.username || "").trim().toLowerCase();
+      const typedUser = String($("cfgUser").value || "").trim().toLowerCase();
+      return (typedUrl && typedUrl !== curUrl) || (typedUser && typedUser !== curUser);
+    }
+
+    function syncConfigUi(opts) {
+      const forceInputs = Boolean(opts && opts.forceInputs);
+      const urlEl = $("cfgUrl");
+      const userEl = $("cfgUser");
+      if (forceInputs || (!cfgDirty && !cfgInitialized)) {
+        if (!urlEl.matches(":focus")) urlEl.value = state.config.server_url || "";
+        if (!userEl.matches(":focus")) userEl.value = state.config.username || "";
+        if (state.config.server_url || state.config.username || forceInputs) cfgInitialized = true;
+      } else if (!cfgDirty) {
+        if (!urlEl.matches(":focus")) urlEl.value = state.config.server_url || "";
+        if (!userEl.matches(":focus")) userEl.value = state.config.username || "";
+      }
+
+      const pill = $("cfgStatusPill");
+      pill.classList.toggle("connected", state.logged_in);
+      pill.textContent = state.logged_in
+        ? `Verbunden: ${state.config.username || "Benutzer"} @ ${shortHost(state.config.server_url)}`
+        : "Nicht verbunden";
+
+      const switching = isConfigSwitching();
+      $("cfgPassLabel").textContent = !state.logged_in
+        ? "Passwort"
+        : (switching
+            ? "Passwort (für Installations-/Benutzerwechsel erforderlich)"
+            : "Passwort (bei bestehendem Login optional)");
+
+      const saveBtn = $("cfgSaveBtn");
+      saveBtn.disabled = settingsBusy;
+      saveBtn.textContent = settingsBusy
+        ? "Verbinde…"
+        : (switching ? "Wechseln & Anmelden" : "Anmelden & Speichern");
+
+      const logoutBtn = $("cfgLogoutBtn");
+      logoutBtn.classList.toggle("hidden", !state.logged_in);
     }
 
     function switchTab(next) {
@@ -1484,8 +1560,7 @@ MONITOR_PAGE_HTML = r"""<!doctype html>
         orca.postMessage({ type: "refresh_orders" });
       }
       if (next === "config") {
-        $("cfgUrl").value = state.config.server_url || "";
-        $("cfgUser").value = state.config.username || "";
+        syncConfigUi({ forceInputs: !cfgDirty });
       }
     }
 
@@ -1543,10 +1618,20 @@ MONITOR_PAGE_HTML = r"""<!doctype html>
       if (window.orca) orca.postMessage({ type: "open_gcode_assign" });
     });
 
-    $("cfgSaveBtn").addEventListener("click", () => {
+    ["cfgUrl", "cfgUser"].forEach((id) => {
+      $(id).addEventListener("input", () => {
+        cfgDirty = true;
+        syncConfigUi();
+      });
+    });
+
+    $("cfgForm").addEventListener("submit", (e) => {
+      e.preventDefault();
+      if (settingsBusy || !window.orca) return;
       $("cfgError").classList.add("hidden");
       $("cfgNotice").classList.add("hidden");
-      if (!window.orca) return;
+      settingsBusy = true;
+      syncConfigUi();
       orca.postMessage({
         type: "save_settings",
         server_url: $("cfgUrl").value.trim(),
@@ -1559,12 +1644,20 @@ MONITOR_PAGE_HTML = r"""<!doctype html>
     });
 
     $("cfgLogoutBtn").addEventListener("click", () => {
-      if (window.orca) orca.postMessage({ type: "logout" });
+      if (!window.orca) return;
+      $("cfgError").classList.add("hidden");
+      $("cfgNotice").classList.add("hidden");
+      $("cfgPass").value = "";
+      settingsBusy = false;
+      orca.postMessage({ type: "logout" });
     });
 
     function scheduleAutoRefresh() {
-      if (autoTimer) { clearInterval(autoTimer); autoTimer = null; }
       const sec = Number(state.config.auto_refresh_sec || 0);
+      const nextKey = `${state.logged_in ? 1 : 0}:${sec}`;
+      if (nextKey === lastAutoKey) return;
+      lastAutoKey = nextKey;
+      if (autoTimer) { clearInterval(autoTimer); autoTimer = null; }
       if (sec > 0 && state.logged_in && window.orca) {
         autoTimer = setInterval(() => {
           orca.postMessage({ type: activeTab === "orders" ? "refresh_orders" : "refresh" });
@@ -1791,28 +1884,51 @@ MONITOR_PAGE_HTML = r"""<!doctype html>
       if (msg.type === "settings_state") {
         if (msg.config) state.config = { ...state.config, ...msg.config };
         state.logged_in = Boolean(msg.logged_in);
+        settingsBusy = Boolean(msg.busy);
+        if (!state.logged_in) {
+          state.devices = [];
+          state.orders = [];
+          state.updated_at = "";
+          state.error = "";
+          renderMonitor();
+          renderOrders();
+        }
         if (msg.error) { $("cfgError").textContent = msg.error; $("cfgError").classList.remove("hidden"); }
         else $("cfgError").classList.add("hidden");
-        if (msg.notice) { $("cfgNotice").textContent = msg.notice; $("cfgNotice").classList.remove("hidden"); }
-        else $("cfgNotice").classList.add("hidden");
+        if (msg.notice) {
+          $("cfgNotice").textContent = msg.notice;
+          $("cfgNotice").classList.remove("hidden");
+          cfgDirty = false;
+        } else {
+          $("cfgNotice").classList.add("hidden");
+        }
+        syncConfigUi({ forceInputs: Boolean(msg.notice) });
         updateChrome();
         scheduleAutoRefresh();
         return;
       }
       if (msg.type === "orders_state") {
-        if (Array.isArray(msg.orders)) state.orders = msg.orders;
+        if (msg.logged_in !== undefined && !msg.logged_in) state.orders = [];
+        else if (Array.isArray(msg.orders)) state.orders = msg.orders;
         renderOrders();
         return;
       }
       if (msg.type !== "state") return;
       state.logged_in = Boolean(msg.logged_in);
       if (msg.config) state.config = { ...state.config, ...msg.config };
-      if (Array.isArray(msg.devices)) state.devices = msg.devices;
-      if (Array.isArray(msg.orders)) state.orders = msg.orders;
-      if (msg.updated_at !== undefined) state.updated_at = msg.updated_at;
+      if (!state.logged_in) {
+        state.devices = [];
+        state.orders = [];
+        state.updated_at = "";
+      } else {
+        if (Array.isArray(msg.devices)) state.devices = msg.devices;
+        if (Array.isArray(msg.orders)) state.orders = msg.orders;
+        if (msg.updated_at !== undefined) state.updated_at = msg.updated_at;
+      }
       state.error = msg.error || "";
       state.busy = Boolean(msg.busy);
       updateChrome();
+      syncConfigUi();
       renderMonitor();
       renderOrders();
       scheduleAutoRefresh();
@@ -2767,8 +2883,10 @@ class ForgeBasePage(orca.pages.PagesPluginCapabilityBase):
         _PAGE_INSTANCE = self
         if not hasattr(self, "_state_lock"):
             self._state_lock = threading.Lock()
+            self._session_epoch = 0
             self._pending = []
             self._worker_busy = False
+            self._worker_epoch = -1
             self._cached_devices = []
             self._cached_updated_at = ""
             self._cached_error = ""
@@ -2776,6 +2894,7 @@ class ForgeBasePage(orca.pages.PagesPluginCapabilityBase):
             self._orders_lock = threading.Lock()
             self._orders_pending = []
             self._orders_busy = False
+            self._orders_epoch = -1
             self._cached_orders = []
             self._cached_orders_at = ""
             self._cached_device_meta = {}
@@ -2783,10 +2902,33 @@ class ForgeBasePage(orca.pages.PagesPluginCapabilityBase):
             self._settings_lock = threading.Lock()
             self._settings_pending = []
             self._settings_busy = False
+            self._settings_epoch = -1
             self._gcode_win = None
             self._gcode_lock = threading.Lock()
             self._gcode_pending = []
             self._gcode_busy = False
+
+    def _clear_session_caches(self, bump_epoch: bool = True, reset_settings_worker: bool = False):
+        """Clear all cached ForgeBase data and invalidate any in-flight background workers."""
+        if bump_epoch:
+            self._session_epoch += 1
+        self._cached_devices = []
+        self._cached_device_meta = {}
+        self._cached_updated_at = ""
+        self._cached_error = ""
+        self._cached_orders = []
+        self._cached_orders_at = ""
+        _SHARED_STATUS["open_orders"] = None
+        with self._state_lock:
+            self._pending.clear()
+            self._worker_busy = False
+        with self._orders_lock:
+            self._orders_pending.clear()
+            self._orders_busy = False
+        if reset_settings_worker:
+            with self._settings_lock:
+                self._settings_pending.clear()
+                self._settings_busy = False
 
     def on_load(self):
         self._ensure_state()
@@ -2891,7 +3033,7 @@ class ForgeBasePage(orca.pages.PagesPluginCapabilityBase):
 
     def _sync_shared_summary(self, cfg: dict, devices: list | None = None):
         logged_in = bool(cfg.get("server_url") and cfg.get("access_token"))
-        devs = self._cached_devices if devices is None else devices
+        devs = [] if not logged_in else (self._cached_devices if devices is None else devices)
         _SHARED_STATUS.update(
             {
                 "logged_in": logged_in,
@@ -2917,11 +3059,11 @@ class ForgeBasePage(orca.pages.PagesPluginCapabilityBase):
             "type": "state",
             "logged_in": logged_in,
             "config": self._public_cfg(cfg),
-            "devices": self._cached_devices if devices is None else devices,
-            "orders": list(self._cached_orders or []),
-            "updated_at": self._cached_updated_at if updated_at is None else updated_at,
+            "devices": [] if not logged_in else (self._cached_devices if devices is None else devices),
+            "orders": [] if not logged_in else list(self._cached_orders or []),
+            "updated_at": "" if not logged_in else (self._cached_updated_at if updated_at is None else updated_at),
             "error": error,
-            "busy": busy,
+            "busy": busy if logged_in else False,
         }
 
     def _push_monitor_state_safe(self, payload: dict | None = None):
@@ -2991,21 +3133,37 @@ class ForgeBasePage(orca.pages.PagesPluginCapabilityBase):
             cards.append(build_device_card_view(dev, tdata, material_map))
         return cards, device_meta
 
-    def _spawn_bg_worker(self, lock, pending_list: list, busy_attr: str, task_fn, on_perm_error):
+    def _spawn_bg_worker(
+        self,
+        lock,
+        pending_list: list,
+        busy_attr: str,
+        task_fn,
+        on_perm_error,
+        epoch_attr: str | None = None,
+        run_epoch: int | None = None,
+    ):
         """Run an HTTP task in a daemon thread and store its outcome for UI-thread polling."""
         with lock:
-            if getattr(self, busy_attr):
+            same_epoch = epoch_attr is None or getattr(self, epoch_attr, -1) == run_epoch
+            if getattr(self, busy_attr) and same_epoch:
                 return False
             setattr(self, busy_attr, True)
+            if epoch_attr is not None:
+                setattr(self, epoch_attr, run_epoch)
 
         def _runner():
             try:
                 outcome = task_fn()
             except Exception as exc:
                 outcome = {"kind": "error", "error": f"Unerwarteter Fehler: {exc}", "status_code": None}
+            if run_epoch is not None and isinstance(outcome, dict):
+                outcome["epoch"] = run_epoch
             with lock:
-                pending_list.append(outcome)
-                setattr(self, busy_attr, False)
+                is_current = epoch_attr is None or getattr(self, epoch_attr, -1) == run_epoch
+                if is_current:
+                    pending_list.append(outcome)
+                    setattr(self, busy_attr, False)
 
         try:
             thread = threading.Thread(target=_runner, daemon=True)
@@ -3013,12 +3171,14 @@ class ForgeBasePage(orca.pages.PagesPluginCapabilityBase):
             return True
         except PermissionError:
             with lock:
-                setattr(self, busy_attr, False)
+                if epoch_attr is None or getattr(self, epoch_attr, -1) == run_epoch:
+                    setattr(self, busy_attr, False)
             on_perm_error()
             return False
 
     def _start_worker(self, task_fn, cfg_for_error: dict):
         self._ensure_state()
+        run_epoch = self._session_epoch
         return self._spawn_bg_worker(
             self._state_lock,
             self._pending,
@@ -3031,6 +3191,8 @@ class ForgeBasePage(orca.pages.PagesPluginCapabilityBase):
                     busy=False,
                 )
             ),
+            epoch_attr="_worker_epoch",
+            run_epoch=run_epoch,
         )
 
     def _worker_refresh(self, raw_url: str, token: str) -> dict:
@@ -3050,13 +3212,18 @@ class ForgeBasePage(orca.pages.PagesPluginCapabilityBase):
                 "status_code": exc.status_code,
             }
 
-    def _apply_worker_outcome(self, outcome: dict) -> dict:
+    def _apply_worker_outcome(self, outcome: dict) -> dict | None:
+        if outcome.get("epoch") is not None and outcome.get("epoch") != self._session_epoch:
+            return None
+
         kind = outcome.get("kind")
 
         if kind == "refresh_ok":
             cfg = self._read_cfg()
+            if not (cfg.get("server_url") and cfg.get("access_token")):
+                return None
             self._cached_devices = outcome["cards"]
-            self._cached_device_meta = outcome.get("device_meta") or self._cached_device_meta
+            self._cached_device_meta = dict(outcome.get("device_meta") or {})
             self._cached_updated_at = outcome["updated_at"]
             self._cached_error = ""
             return self._build_state_payload(
@@ -3069,13 +3236,20 @@ class ForgeBasePage(orca.pages.PagesPluginCapabilityBase):
 
         if kind == "refresh_err" and outcome.get("status_code") == 401:
             cfg = self._write_cfg({"access_token": ""})
-            self._cached_devices = []
-            self._cached_updated_at = ""
+            self._clear_session_caches(bump_epoch=True)
+            self._push_orders_state(self._build_orders_payload(cfg, busy=False))
+            self._push_settings_state(
+                self._build_settings_payload(
+                    cfg,
+                    error="Session abgelaufen – bitte neu anmelden.",
+                    busy=False,
+                )
+            )
             return self._build_state_payload(
                 cfg,
                 devices=[],
                 updated_at="",
-                error="Session abgelaufen – bitte über ⚙ Konfigurieren neu anmelden.",
+                error="Session abgelaufen – bitte unter Konfiguration neu anmelden.",
                 busy=False,
             )
 
@@ -3096,7 +3270,7 @@ class ForgeBasePage(orca.pages.PagesPluginCapabilityBase):
             "orders": self._cached_orders if logged_in else [],
             "updated_at": self._cached_orders_at if logged_in else "",
             "error": error,
-            "busy": busy,
+            "busy": busy if logged_in else False,
         }
 
     def _push_orders_state(self, payload: dict):
@@ -3113,6 +3287,7 @@ class ForgeBasePage(orca.pages.PagesPluginCapabilityBase):
                 orders_tab.post_message(payload)
             except Exception:
                 pass
+        self._push_monitor_state_safe(payload)
 
     def _worker_orders(self, raw_url: str, token: str, cached_meta: dict) -> dict:
         try:
@@ -3138,6 +3313,7 @@ class ForgeBasePage(orca.pages.PagesPluginCapabilityBase):
             self._push_orders_state(self._build_orders_payload(cfg, busy=False))
             return False
         cached_meta = dict(self._cached_device_meta)
+        run_epoch = self._session_epoch
         return self._spawn_bg_worker(
             self._orders_lock,
             self._orders_pending,
@@ -3150,14 +3326,22 @@ class ForgeBasePage(orca.pages.PagesPluginCapabilityBase):
                     busy=False,
                 )
             ),
+            epoch_attr="_orders_epoch",
+            run_epoch=run_epoch,
         )
 
-    def _apply_orders_outcome(self, outcome: dict) -> dict:
+    def _apply_orders_outcome(self, outcome: dict) -> dict | None:
+        if outcome.get("epoch") is not None and outcome.get("epoch") != self._session_epoch:
+            return None
+
         kind = outcome.get("kind")
         if kind == "orders_ok":
             cfg = self._read_cfg()
+            if not (cfg.get("server_url") and cfg.get("access_token")):
+                return None
             self._cached_orders = outcome["orders"]
-            self._cached_device_meta = outcome.get("device_meta") or self._cached_device_meta
+            if outcome.get("device_meta"):
+                self._cached_device_meta = dict(outcome["device_meta"])
             self._cached_orders_at = outcome["updated_at"]
             _SHARED_STATUS["open_orders"] = sum(
                 1 for o in self._cached_orders if o.get("status") == "open"
@@ -3166,21 +3350,26 @@ class ForgeBasePage(orca.pages.PagesPluginCapabilityBase):
 
         if outcome.get("status_code") == 401:
             cfg = self._write_cfg({"access_token": ""})
-            self._cached_orders = []
-            self._cached_orders_at = ""
-            _SHARED_STATUS["open_orders"] = None
+            self._clear_session_caches(bump_epoch=True)
             self._push_monitor_state_safe(
                 self._build_state_payload(
                     cfg,
                     devices=[],
                     updated_at="",
-                    error="Session abgelaufen – bitte über ⚙ Konfigurieren neu anmelden.",
+                    error="Session abgelaufen – bitte unter Konfiguration neu anmelden.",
+                    busy=False,
+                )
+            )
+            self._push_settings_state(
+                self._build_settings_payload(
+                    cfg,
+                    error="Session abgelaufen – bitte neu anmelden.",
                     busy=False,
                 )
             )
             return self._build_orders_payload(
                 cfg,
-                error="Session abgelaufen – bitte über ⚙ Konfigurieren neu anmelden.",
+                error="Session abgelaufen – bitte unter Konfiguration neu anmelden.",
                 busy=False,
             )
 
@@ -3220,7 +3409,9 @@ class ForgeBasePage(orca.pages.PagesPluginCapabilityBase):
                     self._orders_pending.clear()
                 still_busy = self._orders_busy
             if drained is not None:
-                self._push_orders_state(self._apply_orders_outcome(drained))
+                orders_payload = self._apply_orders_outcome(drained)
+                if orders_payload is not None:
+                    self._push_orders_state(orders_payload)
             elif not still_busy:
                 self._push_orders_state(self._build_orders_payload(self._read_cfg(), busy=False))
             return
@@ -3288,7 +3479,7 @@ class ForgeBasePage(orca.pages.PagesPluginCapabilityBase):
             "busy": busy,
         }
 
-    def _push_settings_state(self, payload: dict):
+    def _push_settings_state(self, payload: dict, include_main_tab: bool = True):
         win = getattr(self, "_settings_win", None)
         if win is not None:
             try:
@@ -3296,6 +3487,8 @@ class ForgeBasePage(orca.pages.PagesPluginCapabilityBase):
                     win.post(payload)
             except Exception:
                 pass
+        if include_main_tab:
+            self._push_monitor_state_safe(payload)
 
     def _worker_save_settings(
         self,
@@ -3306,19 +3499,34 @@ class ForgeBasePage(orca.pages.PagesPluginCapabilityBase):
         auto_refresh_sec: int,
         existing_cfg: dict,
     ) -> dict:
+        switching = False
         try:
             server_url = normalize_server_url(raw_url)
             clean_user = str(username or "").strip()
             if not clean_user:
                 raise ForgeBaseApiError("Bitte einen Benutzernamen eingeben.")
 
-            existing_url = str(existing_cfg.get("server_url") or "").strip()
+            existing_url_raw = str(existing_cfg.get("server_url") or "").strip()
+            try:
+                existing_url = normalize_server_url(existing_url_raw) if existing_url_raw else ""
+            except ForgeBaseApiError:
+                existing_url = existing_url_raw
             existing_user = str(existing_cfg.get("username") or "").strip()
             existing_token = str(existing_cfg.get("access_token") or "").strip()
 
-            need_login = bool(password) or not existing_token or server_url != existing_url or clean_user != existing_user
+            url_changed = bool(existing_url) and server_url.lower() != existing_url.lower()
+            user_changed = bool(existing_user) and clean_user.lower() != existing_user.lower()
+            switching = url_changed or user_changed
+
+            need_login = bool(password) or not existing_token or server_url.lower() != existing_url.lower() or clean_user.lower() != existing_user.lower()
             if need_login:
                 if not password:
+                    if url_changed and user_changed:
+                        raise ForgeBaseApiError("Für den Wechsel von Installation und Benutzer bitte das Passwort eingeben.")
+                    if url_changed:
+                        raise ForgeBaseApiError("Für den Wechsel der ForgeBase-Installation bitte das Passwort eingeben.")
+                    if user_changed:
+                        raise ForgeBaseApiError("Für den Benutzerwechsel bitte das Passwort eingeben.")
                     raise ForgeBaseApiError("Bitte Passwort für die Anmeldung eingeben.")
                 auth_resp = http_json_request(
                     f"{server_url}/api/auth/login",
@@ -3347,16 +3555,28 @@ class ForgeBasePage(orca.pages.PagesPluginCapabilityBase):
                 "device_meta": device_meta,
                 "updated_at": datetime.now().strftime("%H:%M:%S"),
                 "did_login": need_login,
+                "switching": switching,
+                "url_changed": url_changed,
+                "user_changed": user_changed,
             }
         except ForgeBaseApiError as exc:
             return {
                 "kind": "settings_err",
                 "error": str(exc),
                 "status_code": exc.status_code,
+                "switching": switching,
             }
 
-    def _apply_settings_outcome(self, outcome: dict) -> dict:
+    def _apply_settings_outcome(self, outcome: dict) -> dict | None:
+        if outcome.get("epoch") is not None and outcome.get("epoch") != self._session_epoch:
+            return None
+
         if outcome.get("kind") == "settings_ok":
+            did_login = bool(outcome.get("did_login"))
+            switching = bool(outcome.get("switching"))
+            if did_login or switching:
+                self._clear_session_caches(bump_epoch=True)
+
             cfg = self._write_cfg(
                 {
                     "server_url": outcome["server_url"],
@@ -3367,7 +3587,7 @@ class ForgeBasePage(orca.pages.PagesPluginCapabilityBase):
                 }
             )
             self._cached_devices = outcome["cards"]
-            self._cached_device_meta = outcome.get("device_meta") or self._cached_device_meta
+            self._cached_device_meta = dict(outcome.get("device_meta") or {})
             self._cached_updated_at = outcome["updated_at"]
             self._cached_error = ""
             self._push_monitor_state_safe(
@@ -3379,17 +3599,36 @@ class ForgeBasePage(orca.pages.PagesPluginCapabilityBase):
                     busy=False,
                 )
             )
-            if outcome.get("did_login"):
-                self._cached_orders = []
-                self._cached_orders_at = ""
+            if did_login or switching:
+                self._push_orders_state(self._build_orders_payload(cfg, busy=True))
                 self._start_orders_worker(cfg)
             else:
                 self._push_orders_state(self._build_orders_payload(cfg, busy=self._orders_busy))
-            notice = "Erfolgreich mit ForgeBase verbunden und gespeichert!" if outcome.get("did_login") else "Einstellungen gespeichert."
+
+            if outcome.get("url_changed"):
+                notice = f"Installation gewechselt: Verbunden mit {outcome['server_url']} ({outcome['username']})."
+            elif outcome.get("user_changed"):
+                notice = f"Benutzer gewechselt: Angemeldet als {outcome['username']}."
+            elif did_login:
+                notice = f"Erfolgreich als {outcome['username']} mit ForgeBase verbunden und gespeichert!"
+            else:
+                notice = "Einstellungen gespeichert."
             return self._build_settings_payload(cfg, notice=notice, busy=False)
 
         if outcome.get("status_code") == 401:
+            if outcome.get("switching"):
+                cfg = self._read_cfg()
+                return self._build_settings_payload(
+                    cfg,
+                    error=str(outcome.get("error") or "Anmeldung beim Wechsel fehlgeschlagen."),
+                    busy=False,
+                )
             cfg = self._write_cfg({"access_token": ""})
+            self._clear_session_caches(bump_epoch=True)
+            self._push_monitor_state_safe(
+                self._build_state_payload(cfg, devices=[], updated_at="", error="", busy=False)
+            )
+            self._push_orders_state(self._build_orders_payload(cfg, busy=False))
             return self._build_settings_payload(
                 cfg,
                 error=str(outcome.get("error") or "Anmeldung fehlgeschlagen."),
@@ -3423,27 +3662,33 @@ class ForgeBasePage(orca.pages.PagesPluginCapabilityBase):
                     self._settings_pending.clear()
                 still_busy = self._settings_busy
             if drained is not None:
-                self._push_settings_state(self._apply_settings_outcome(drained))
+                settings_payload = self._apply_settings_outcome(drained)
+                if settings_payload is not None:
+                    self._push_settings_state(settings_payload)
             elif not still_busy:
-                self._push_settings_state(self._build_settings_payload(self._read_cfg(), busy=False))
+                self._push_settings_state(
+                    self._build_settings_payload(self._read_cfg(), busy=False),
+                    include_main_tab=False,
+                )
             return
 
         if msg_type == "ready":
-            self._push_settings_state(self._build_settings_payload(self._read_cfg(), busy=self._settings_busy))
+            self._push_settings_state(
+                self._build_settings_payload(self._read_cfg(), busy=self._settings_busy),
+                include_main_tab=False,
+            )
             return
 
         if msg_type == "logout":
             cfg = self._write_cfg({"access_token": ""})
-            self._cached_devices = []
-            self._cached_updated_at = ""
-            self._cached_orders = []
-            self._cached_orders_at = ""
-            _SHARED_STATUS["open_orders"] = None
+            self._clear_session_caches(bump_epoch=True, reset_settings_worker=True)
             self._push_monitor_state_safe(
                 self._build_state_payload(cfg, devices=[], updated_at="", error="", busy=False)
             )
             self._push_orders_state(self._build_orders_payload(cfg, busy=False))
-            self._push_settings_state(self._build_settings_payload(cfg, notice="Abgemeldet.", busy=False))
+            self._push_settings_state(
+                self._build_settings_payload(cfg, notice="Erfolgreich abgemeldet.", busy=False)
+            )
             return
 
         if msg_type == "save_settings":
@@ -3453,6 +3698,7 @@ class ForgeBasePage(orca.pages.PagesPluginCapabilityBase):
             password = str(data.get("password") or "")
             mon_only = bool(data.get("monitor_only", True))
             auto_sec = int(data.get("auto_refresh_sec") or 0)
+            run_epoch = self._session_epoch
             self._push_settings_state(self._build_settings_payload(cfg, busy=True))
             self._spawn_bg_worker(
                 self._settings_lock,
@@ -3466,6 +3712,8 @@ class ForgeBasePage(orca.pages.PagesPluginCapabilityBase):
                         busy=False,
                     )
                 ),
+                epoch_attr="_settings_epoch",
+                run_epoch=run_epoch,
             )
 
     def open_settings_window(self):
@@ -3529,11 +3777,17 @@ class ForgeBasePage(orca.pages.PagesPluginCapabilityBase):
                     drained_settings = self._settings_pending.pop(-1)
                     self._settings_pending.clear()
             if drained_settings is not None:
-                self.post_message(self._apply_settings_outcome(drained_settings))
+                settings_payload = self._apply_settings_outcome(drained_settings)
+                if settings_payload is not None:
+                    self._push_settings_state(settings_payload)
             if drained_orders is not None:
-                self.post_message(self._apply_orders_outcome(drained_orders))
+                orders_payload = self._apply_orders_outcome(drained_orders)
+                if orders_payload is not None:
+                    self._push_orders_state(orders_payload)
             if drained is not None:
-                self.post_message(self._apply_worker_outcome(drained))
+                monitor_payload = self._apply_worker_outcome(drained)
+                if monitor_payload is not None:
+                    self.post_message(monitor_payload)
             elif drained_orders is None and drained_settings is None and not still_busy:
                 self.post_message(self._build_state_payload(self._read_cfg(), busy=False))
             return
@@ -3564,7 +3818,7 @@ class ForgeBasePage(orca.pages.PagesPluginCapabilityBase):
             return
 
         if msg_type in ("save_settings", "logout"):
-            self.handle_settings_message(data)
+            self._on_settings_message(data)
             return
 
         if msg_type == "open_orders_popup":
