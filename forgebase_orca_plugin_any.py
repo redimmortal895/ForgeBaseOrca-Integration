@@ -6,7 +6,7 @@
 # name = "ForgeBase Integration"
 # description = "FDM-Überwachungsmonitor, Aufträge-Tab mit Popup, G-Code-Auftragszuordnung beim Slicen sowie getrenntes Login-/Einstellungsfenster für ForgeBase."
 # author = "redimmortal895"
-# version = "0.7.2"
+# version = "0.7.3"
 # ///
 
 import base64
@@ -735,7 +735,42 @@ def is_3d_print_order(order: dict, device_by_id: dict[int, dict]) -> bool:
     return is_fdm_printer(dev)
 
 
-def build_order_card_view(order: dict) -> dict:
+def _resolve_device_name(raw_name, raw_id, device_by_id: dict[int, dict] | None = None) -> str:
+    name = str(raw_name or "").strip()
+    if name:
+        return name
+    if raw_id is not None and device_by_id:
+        try:
+            dev = device_by_id.get(int(raw_id))
+            if isinstance(dev, dict):
+                return str(dev.get("name") or "").strip()
+        except (TypeError, ValueError):
+            pass
+    return ""
+
+
+def extract_order_planned_printers(order: dict, device_by_id: dict[int, dict] | None = None) -> list[str]:
+    """Return unique planned printer names from order level and all order positions."""
+    printers: list[str] = []
+    seen: set[str] = set()
+
+    def _add(val: str):
+        clean = str(val or "").strip()
+        if not clean:
+            return
+        key = clean.lower()
+        if key not in seen:
+            seen.add(key)
+            printers.append(clean)
+
+    _add(_resolve_device_name(order.get("device_name"), order.get("device_id"), device_by_id))
+    for pos in (order.get("positions") or []):
+        if isinstance(pos, dict):
+            _add(_resolve_device_name(pos.get("device_name"), pos.get("device_id"), device_by_id))
+    return printers
+
+
+def build_order_card_view(order: dict, device_by_id: dict[int, dict] | None = None) -> dict:
     """Normalize a ForgeBase order record into compact display fields."""
     status = str(order.get("status") or "open").strip().lower()
     priority = str(order.get("priority") or "normal").strip().lower()
@@ -762,6 +797,8 @@ def build_order_card_view(order: dict) -> dict:
 
     hours_val = float(order.get("estimated_print_hours") or 0.0)
     grams_val = float(order.get("estimated_material_grams") or 0.0)
+    planned_printers = extract_order_planned_printers(order, device_by_id)
+    positions_raw = order.get("positions") if isinstance(order.get("positions"), list) else []
 
     return {
         "id": order.get("id"),
@@ -774,7 +811,9 @@ def build_order_card_view(order: dict) -> dict:
         "priority_label": ORDER_PRIORITY_LABELS.get(priority, priority),
         "due_label": due_label,
         "quantity": int(order.get("quantity") or 1),
-        "device_name": str(order.get("device_name") or "").strip(),
+        "positions_count": int(order.get("positions_count") or len(positions_raw)),
+        "device_name": ", ".join(planned_printers),
+        "planned_printers": planned_printers,
         "material_label": material_label,
         "hours_label": f"{hours_val:.1f} h" if hours_val > 0 else "",
         "grams_label": f"{grams_val:.0f} g" if grams_val > 0 else "",
@@ -807,7 +846,7 @@ def fetch_orders_snapshot(
             pass
 
     cards = [
-        build_order_card_view(order)
+        build_order_card_view(order, device_by_id)
         for order in raw_orders
         if isinstance(order, dict) and is_3d_print_order(order, device_by_id)
     ]
@@ -1273,6 +1312,14 @@ MONITOR_PAGE_HTML = r"""<!doctype html>
     .o-num { font-family: ui-monospace, monospace; font-size: 11px; font-weight: 700; color: #93c5fd; }
     .o-title { font-size: 14px; font-weight: 700; color: #f8fafc; margin-top: 2px; }
     .o-meta { font-size: 11px; color: var(--muted); display: flex; flex-wrap: wrap; gap: 8px; }
+    .o-printer {
+      display: inline-flex; align-items: center; gap: 5px; width: fit-content;
+      padding: 3px 9px; border-radius: 999px; font-size: 11px; font-weight: 700;
+      border: 1px solid rgba(59, 130, 246, 0.35); background: rgba(59, 130, 246, 0.14); color: #93c5fd;
+    }
+    .o-printer.unassigned {
+      border-color: var(--border); background: var(--surface-3); color: var(--muted); font-weight: 600;
+    }
 
     /* Config Sub-Tab */
     .cfg-card {
@@ -1412,7 +1459,7 @@ MONITOR_PAGE_HTML = r"""<!doctype html>
         <!-- SUB-TAB 2: AUFTRÄGE -->
         <section id="panelOrders" class="hidden">
           <div class="orders-toolbar" style="margin-bottom: 12px;">
-            <input id="orderSearch" type="text" class="search-input" placeholder="Auftrag suchen (Nummer, Titel, Kunde, Material)…" />
+            <input id="orderSearch" type="text" class="search-input" placeholder="Auftrag suchen (Nummer, Titel, Kunde, Drucker, Material)…" />
             <div class="filter-group">
               <button type="button" class="filter-pill active" data-ofilter="all" id="ofAll">Alle</button>
               <button type="button" class="filter-pill" data-ofilter="active" id="ofActive">Aktiv</button>
@@ -1841,7 +1888,7 @@ MONITOR_PAGE_HTML = r"""<!doctype html>
       const filtered = list.filter((o) => {
         if (orderFilter !== "all" && String(o.status || "open").toLowerCase() !== orderFilter) return false;
         if (!q) return true;
-        const hay = `${o.order_number || ""} ${o.title || ""} ${o.customer_name || ""} ${o.material_label || ""}`.toLowerCase();
+        const hay = `${o.order_number || ""} ${o.title || ""} ${o.customer_name || ""} ${o.device_name || ""} ${o.material_label || ""}`.toLowerCase();
         return hay.includes(q);
       });
 
@@ -1865,6 +1912,9 @@ MONITOR_PAGE_HTML = r"""<!doctype html>
         head.appendChild(left);
         head.appendChild(el("span", `st-pill ${o.status === "active" ? "printing" : "ready"}`, o.status_label || o.status));
         card.appendChild(head);
+
+        const plannedTxt = o.device_name ? `🖨 Geplanter Drucker: ${o.device_name}` : "🖨 Geplanter Drucker: Nicht geplant";
+        card.appendChild(el("div", `o-printer${o.device_name ? "" : " unassigned"}`, plannedTxt));
 
         const meta = el("div", "o-meta");
         if (o.customer_name) meta.appendChild(el("span", "", `Kunde: ${o.customer_name}`));
@@ -2600,7 +2650,18 @@ GCODE_ASSIGN_WINDOW_HTML = """<!doctype html>
   .order-item:hover { background: rgba(148, 163, 184, 0.12); }
   .order-item.selected { background: rgba(37, 99, 235, 0.22); border-color: rgba(59, 130, 246, 0.65); }
   .order-top { display: flex; align-items: center; justify-content: space-between; gap: 8px; font-size: 12px; font-weight: 700; }
-  .order-sub { font-size: 11px; color: var(--muted); margin-top: 2px; }
+  .order-sub { font-size: 11px; color: var(--muted); margin-top: 3px; display: flex; align-items: center; flex-wrap: wrap; gap: 6px; }
+  .printer-tag {
+    display: inline-flex; align-items: center; gap: 4px;
+    padding: 1px 7px; border-radius: 999px; font-size: 10px; font-weight: 700;
+    background: rgba(59, 130, 246, 0.16); border: 1px solid rgba(59, 130, 246, 0.38); color: #93c5fd;
+  }
+  .printer-tag.match {
+    background: rgba(16, 185, 129, 0.18); border-color: rgba(52, 211, 153, 0.5); color: #34d399;
+  }
+  .printer-tag.none {
+    background: rgba(148, 163, 184, 0.12); border-color: rgba(148, 163, 184, 0.25); color: #94a3b8; font-weight: 600;
+  }
   .st-active { color: #60a5fa; font-size: 10px; font-weight: 700; }
   .st-open { color: #94a3b8; font-size: 10px; font-weight: 700; }
   .status-msg { font-size: 11px; min-height: 16px; color: var(--muted); }
@@ -2634,7 +2695,7 @@ GCODE_ASSIGN_WINDOW_HTML = """<!doctype html>
   </header>
   <main>
     <div>
-      <input id="searchInput" type="text" placeholder="Auftrag suchen (Nummer, Titel, Kunde)…" />
+      <input id="searchInput" type="text" placeholder="Auftrag suchen (Nummer, Titel, Kunde, Drucker)…" />
     </div>
     <div id="ordersList" class="orders-list"></div>
     <div>
@@ -2662,6 +2723,7 @@ GCODE_ASSIGN_WINDOW_HTML = """<!doctype html>
   let allOrders = [];
   let selectedOrderId = null;
   let busy = false;
+  let currentPrinterModel = "";
 
   const fileMetaEl = document.getElementById("fileMeta");
   const searchInput = document.getElementById("searchInput");
@@ -2698,19 +2760,52 @@ GCODE_ASSIGN_WINDOW_HTML = """<!doctype html>
     return (b / (1024 * 1024)).toFixed(2) + " MB";
   }
 
+  function getOrderPrinters(order) {
+    if (!order || typeof order !== "object") return [];
+    if (Array.isArray(order.planned_printers) && order.planned_printers.length > 0) {
+      return order.planned_printers.filter(Boolean);
+    }
+    const out = [];
+    const seen = new Set();
+    const add = (val) => {
+      const s = String(val || "").trim();
+      if (!s) return;
+      const k = s.toLowerCase();
+      if (!seen.has(k)) { seen.add(k); out.push(s); }
+    };
+    add(order.device_name);
+    if (Array.isArray(order.positions)) {
+      order.positions.forEach((p) => add(p && p.device_name));
+    }
+    return out;
+  }
+
+  function matchesSlicedPrinter(printers) {
+    const model = String(currentPrinterModel || "").trim().toLowerCase();
+    if (!model || !Array.isArray(printers) || printers.length === 0) return false;
+    return printers.some((p) => {
+      const pn = String(p || "").trim().toLowerCase();
+      return pn && (pn === model || pn.includes(model) || model.includes(pn));
+    });
+  }
+
   function renderPositions(order) {
     posSelect.innerHTML = "";
+    const orderPrinters = getOrderPrinters(order);
     const optNone = document.createElement("option");
     optNone.value = "";
-    optNone.textContent = "— Ohne bestimmte Position —";
+    optNone.textContent = orderPrinters.length > 0
+      ? `— Ohne bestimmte Position (Geplant: ${orderPrinters.join(", ")}) —`
+      : "— Ohne bestimmte Position (Kein Drucker geplant) —";
     posSelect.appendChild(optNone);
     if (!order || !Array.isArray(order.positions)) return;
     order.positions.forEach((p, idx) => {
       const opt = document.createElement("option");
       opt.value = String(p.id || "");
       const num = "Pos. " + String(idx + 1).padStart(2, "0");
-      const dev = p.device_name ? ` (${p.device_name})` : "";
-      opt.textContent = `${num} · ${p.title || "Position"}${dev}`;
+      const plannedDev = String((p && p.device_name) || (order && order.device_name) || "").trim();
+      const devLabel = plannedDev ? ` · Drucker: ${plannedDev}` : " · Drucker: Nicht geplant";
+      opt.textContent = `${num} · ${p.title || "Position"}${devLabel}`;
       posSelect.appendChild(opt);
     });
     if (order.positions.length === 1) {
@@ -2723,7 +2818,8 @@ GCODE_ASSIGN_WINDOW_HTML = """<!doctype html>
     ordersListEl.innerHTML = "";
     const filtered = allOrders.filter((o) => {
       if (!q) return true;
-      const hay = `${o.order_number || ""} ${o.title || ""} ${o.customer_name || ""}`.toLowerCase();
+      const printersTxt = getOrderPrinters(o).join(" ");
+      const hay = `${o.order_number || ""} ${o.title || ""} ${o.customer_name || ""} ${printersTxt}`.toLowerCase();
       return hay.includes(q);
     });
     if (filtered.length === 0) {
@@ -2761,8 +2857,21 @@ GCODE_ASSIGN_WINDOW_HTML = """<!doctype html>
       div.appendChild(top);
       const sub = document.createElement("div");
       sub.className = "order-sub";
+      const printers = getOrderPrinters(o);
+      const isMatch = matchesSlicedPrinter(printers);
+      const printerTag = document.createElement("span");
+      printerTag.className = "printer-tag" + (printers.length === 0 ? " none" : (isMatch ? " match" : ""));
+      printerTag.textContent = printers.length > 0
+        ? `${isMatch ? "✓ " : "🖨 "}Geplant: ${printers.join(", ")}`
+        : "🖨 Geplant: Nicht festgelegt";
+      sub.appendChild(printerTag);
       const posCount = Array.isArray(o.positions) ? o.positions.length : 0;
-      sub.textContent = [o.customer_name, `${posCount} Pos.`].filter(Boolean).join(" · ");
+      const infoTxt = [o.customer_name, `${posCount} Pos.`].filter(Boolean).join(" · ");
+      if (infoTxt) {
+        const infoSpan = document.createElement("span");
+        infoSpan.textContent = infoTxt;
+        sub.appendChild(infoSpan);
+      }
       div.appendChild(sub);
       ordersListEl.appendChild(div);
     });
@@ -2799,6 +2908,7 @@ GCODE_ASSIGN_WINDOW_HTML = """<!doctype html>
         const f = msg.file || null;
         fileMetaEl.innerHTML = "";
         if (f) {
+          currentPrinterModel = String((f.meta && f.meta.printer_model) || "").trim();
           const addPill = (txt) => {
             const s = document.createElement("span");
             s.className = "pill";
@@ -2814,6 +2924,7 @@ GCODE_ASSIGN_WINDOW_HTML = """<!doctype html>
           if (f.meta && f.meta.weight_g) addPill("⚖ " + f.meta.weight_g + " g");
           if (f.meta && f.meta.printer_model) addPill(f.meta.printer_model);
         } else {
+          currentPrinterModel = "";
           const diag = msg.diag || {};
           const diagParts = [];
           diagParts.push("Pipeline: " + (diag.slicing_cap_registered ? "aktiv" : "nicht verfügbar"));
@@ -3914,10 +4025,41 @@ class ForgeBasePage(orca.pages.PagesPluginCapabilityBase):
             token = str(cfg.get("access_token") or "")
             data = http_json_request(f"{base}/api/orders", token=token, timeout=8.0)
             raw_orders = data.get("orders") if isinstance(data, dict) else (data if isinstance(data, list) else [])
-            filtered = [
-                o for o in (raw_orders or [])
-                if isinstance(o, dict) and str(o.get("status") or "open").lower() in ("active", "open")
-            ]
+
+            device_by_id = dict(getattr(self, "_cached_device_meta", None) or {})
+            if not device_by_id:
+                try:
+                    res_resp = http_json_request(f"{base}/api/orders/resources", token=token, timeout=5.0)
+                    for dev in (res_resp.get("devices") or []) if isinstance(res_resp, dict) else []:
+                        if isinstance(dev, dict) and dev.get("id") is not None:
+                            device_by_id[int(dev["id"])] = dev
+                except Exception:
+                    pass
+
+            filtered = []
+            for raw_o in (raw_orders or []):
+                if not isinstance(raw_o, dict):
+                    continue
+                if str(raw_o.get("status") or "open").lower() not in ("active", "open"):
+                    continue
+                o = dict(raw_o)
+                resolved_order_dev = _resolve_device_name(o.get("device_name"), o.get("device_id"), device_by_id)
+                if resolved_order_dev:
+                    o["device_name"] = resolved_order_dev
+                raw_pos = o.get("positions")
+                if isinstance(raw_pos, list):
+                    enriched_pos = []
+                    for p in raw_pos:
+                        if isinstance(p, dict):
+                            p_copy = dict(p)
+                            p_dev = _resolve_device_name(p_copy.get("device_name"), p_copy.get("device_id"), device_by_id)
+                            if p_dev:
+                                p_copy["device_name"] = p_dev
+                            enriched_pos.append(p_copy)
+                    o["positions"] = enriched_pos
+                o["planned_printers"] = extract_order_planned_printers(o, device_by_id)
+                filtered.append(o)
+
             filtered.sort(key=lambda o: (0 if str(o.get("status") or "").lower() == "active" else 1, -(int(o.get("id") or 0))))
             payload = {
                 "type": "gcode_state",
