@@ -285,8 +285,8 @@ def _build_orca_formatted_filename(base_name: str, raw_bytes: bytes) -> str:
     if not raw_bytes:
         return f"{base_name}.gcode" if base_name else f"OrcaSlicer_{datetime.now().strftime('%Y%m%d_%H%M%S')}.gcode"
 
-    head = raw_bytes[:65536]
-    tail = raw_bytes[-65536:] if len(raw_bytes) > 65536 else b""
+    head = raw_bytes[:262144]
+    tail = raw_bytes[-131072:] if len(raw_bytes) > 262144 else b""
     text = (head + b"\n" + tail).decode("utf-8", errors="ignore")
 
     meta = parse_gcode_quick_meta(raw_bytes)
@@ -303,10 +303,12 @@ def _build_orca_formatted_filename(base_name: str, raw_bytes: bytes) -> str:
     m_noz = re.search(r";\s*nozzle_diameter\s*=\s*([0-9]+(?:[.,][0-9]+)?)", text, re.IGNORECASE)
     nozzle = m_noz.group(1).replace(",", ".") if m_noz else ""
 
-    # Kompakte Druckzeit wie Orca (z. B. "8h39m" statt "8h 39m 12s")
+    # Kompakte Druckzeit wie Orca (z. B. "8h39m" ab 1h, "30m37s" unter 1h)
     compact_time = ""
     if meta.get("print_time"):
-        parts_t = re.findall(r"(\d+)\s*([dhm])", meta["print_time"].lower())
+        low_pt = meta["print_time"].lower()
+        has_dh = bool(re.search(r"\d+\s*[dh]", low_pt))
+        parts_t = re.findall(r"(\d+)\s*([dhm])" if has_dh else r"(\d+)\s*([ms])", low_pt)
         compact_time = "".join(f"{n}{u}" for n, u in parts_t)
 
     weight_str = ""
@@ -322,11 +324,25 @@ def _build_orca_formatted_filename(base_name: str, raw_bytes: bytes) -> str:
             r";\s*filename\s*=\s*([^\r\n]+)",
             r";\s*output_filename\s*=\s*([^\r\n]+)",
             r";\s*object_name\s*=\s*([^\r\n]+)",
+            r"EXCLUDE_OBJECT_DEFINE[^\r\n]*\bNAME=([^\s\r\n]+)",
+            r";\s*printing object\s+([^\r\n]+)",
         ):
             m = re.search(pat, text, re.IGNORECASE)
             if m:
-                cand = os.path.splitext(os.path.basename(m.group(1).strip()))[0]
-                if cand and not cand.startswith(".OrcaSlicer"):
+                raw_cand = m.group(1).strip().strip('"').strip("'")
+                raw_cand = re.sub(
+                    r"(?:[_\s]+id[:_]\d+(?:[_\s]+copy[:_\s]\d+)?)$",
+                    "",
+                    raw_cand,
+                    flags=re.IGNORECASE,
+                ).strip()
+                cand = os.path.splitext(os.path.basename(raw_cand))[0].strip()
+                if (
+                    cand
+                    and not cand.startswith(".")
+                    and not cand.startswith("OrcaSlicer")
+                    and not re.match(r"^\d+(?:\.\d+)*$", cand)
+                ):
                     base_name = cand
                     break
 
@@ -370,13 +386,14 @@ def _build_orca_formatted_filename(base_name: str, raw_bytes: bytes) -> str:
 
 
 def _resolve_clean_gcode_filename(raw_name: str, raw_bytes: bytes) -> str:
-    """Turn Orca temp names like '.OrcaSlicer.upload.2283-...' into the real Orca output filename."""
+    """Turn Orca temp names like '.45392.0.gcode' or '.OrcaSlicer.upload....' into the real output filename."""
     base = os.path.basename(str(raw_name or "").strip())
     is_temp = (
         not base
-        or base.startswith(".OrcaSlicer.")
+        or base.startswith(".")
         or base.startswith("OrcaSlicer.")
         or ".upload." in base
+        or bool(re.match(r"^\.?\d+(?:\.\d+)*\.(?:gcode|gco|bgcode)$", base, re.IGNORECASE))
     )
     if not is_temp:
         if not base.lower().endswith((".gcode", ".gco", ".bgcode", ".3mf")):
