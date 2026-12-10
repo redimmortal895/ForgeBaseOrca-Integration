@@ -5232,17 +5232,25 @@ class ForgeBasePage(orca.pages.PagesPluginCapabilityBase):
                     if isinstance(f, dict) and f.get("id") is not None
                 ]
 
-                # Bestehende Fertigungsdateien (für optionales replace_file_id)
+                # Bestehende Fertigungs- und Projekt-.3mf-Dateien (für optionales replace_file_id)
                 raw_files = o.get("model_files")
                 o["manufacturing_files"] = [
                     {
                         "id": str(mf.get("id") or ""),
-                        "original_name": str(mf.get("original_name") or mf.get("filename") or "Fertigungsdatei"),
+                        "original_name": str(mf.get("original_name") or mf.get("filename") or "Projektdatei"),
                         "revision": int(mf.get("revision") or 1),
                         "position_id": str(mf.get("position_id") or ""),
                     }
                     for mf in (raw_files if isinstance(raw_files, list) else [])
-                    if isinstance(mf, dict) and mf.get("id") and mf.get("file_role") == "manufacturing"
+                    if isinstance(mf, dict)
+                    and mf.get("id")
+                    and (
+                        mf.get("file_role") == "manufacturing"
+                        or (
+                            mf.get("file_role") == "model"
+                            and str(mf.get("ext") or "").lower() == "3mf"
+                        )
+                    )
                 ]
 
                 o["planned_printers"] = extract_order_planned_printers(o, device_by_id)
