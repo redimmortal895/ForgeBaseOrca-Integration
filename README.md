@@ -2,8 +2,9 @@
 
 OrcaSlicer-Plugin zur Anbindung an **ForgeBase** mit getrenntem Konfigurations-/Login-Fenster, Live-FDM-Monitor und Aufträge-Ansicht.
 
-## Features (v0.7.0)
+## Features (v0.8.0)
 
+- **Kombinierter Export (G-Code + Projekt-`.3mf`) mit einem Klick:** Sendet über `POST /api/orders/{orderId}/manufacturing-bundle` sowohl die geslicete Datei (`.gcode` / `.gcode.3mf` → Tab **Fertigungsdaten**) als auch eine temporäre Kopie der vorbereiteten Orca Projekt-`.3mf` (→ Tab **Modell / CAD Daten**) inkl. Profil-Steckbrief, optionalem Ziel-Ordner (`folder_id` / `new_folder_name`) und optionalem Ersetzen (`replace_file_id`, `Rev. +1`). Der offene Projektpfad in OrcaSlicer bleibt dabei unverändert und alle Temp-Dateien werden im `finally`-Block aufgeräumt.
 - **Ein einziger, aufgeräumter `ForgeBase`-Tab mit Untertab-Menü (`Monitor` · `Aufträge` · `Konfiguration`):**
   - **`Monitor`:** Gruppiert nach **AKTIV & ONLINE** (große Live-Karten mit Druckfortschritt, Auftragsnummer-Badge, Temperaturen, geladenen Filamenten & WebUI-Link) und **OFFLINE** (kompaktes 2-Spalten-Grid) mit `Alle / Aktiv / Offline`-Filter & `Nur Monitor`-Schalter.
   - **`Aufträge`:** Direkte Übersicht aller offenen & aktiven 3D-Druck-Aufträge inkl. Suche, Filter, **G-Code zuordnen**-Button und optionalem **Popup ↗**.

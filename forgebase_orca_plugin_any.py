@@ -3255,7 +3255,7 @@ GCODE_ASSIGN_WINDOW_HTML = """<!doctype html>
 <head>
 <meta charset="utf-8" />
 <meta name="viewport" content="width=device-width, initial-scale=1" />
-<title>ForgeBase – G-Code einem Auftrag zuordnen</title>
+<title>ForgeBase – Fertigungspaket an Auftrag senden</title>
 <style>
   :root {
     --bg: #0f172a;
@@ -3266,6 +3266,7 @@ GCODE_ASSIGN_WINDOW_HTML = """<!doctype html>
     --accent: #2563eb;
     --accent-hover: #1d4ed8;
     --ok: #34d399;
+    --warn: #fbbf24;
     --err: #fb7185;
   }
   * { box-sizing: border-box; }
@@ -3280,35 +3281,64 @@ GCODE_ASSIGN_WINDOW_HTML = """<!doctype html>
     overflow: hidden;
   }
   header {
-    padding: 14px 16px;
+    padding: 12px 16px;
     background: var(--card);
     border-bottom: 1px solid var(--border);
   }
   h1 { margin: 0; font-size: 14px; font-weight: 700; display: flex; align-items: center; gap: 8px; }
-  .meta { margin-top: 6px; font-size: 11px; color: var(--muted); display: flex; flex-wrap: wrap; gap: 6px; }
+  .header-actions { display: flex; align-items: center; gap: 6px; flex-wrap: wrap; }
+  .file-pick-lbl {
+    margin: 0; padding: 4px 9px; border-radius: 8px;
+    border: 1px solid rgba(148,163,184,0.3); background: #0f172a;
+    color: #cbd5e1; font-size: 11px; font-weight: 600; cursor: pointer;
+    display: inline-flex; align-items: center; gap: 4px;
+  }
+  .file-pick-lbl:hover { border-color: #60a5fa; color: #f8fafc; }
+  .meta { margin-top: 6px; font-size: 11px; color: var(--muted); display: flex; flex-wrap: wrap; gap: 6px; align-items: center; }
   .pill {
     display: inline-flex; align-items: center; gap: 4px;
     padding: 2px 8px; border-radius: 999px;
     background: rgba(59, 130, 246, 0.14); border: 1px solid rgba(59, 130, 246, 0.35);
     color: #93c5fd; font-family: ui-monospace, monospace; font-size: 10px; font-weight: 700;
   }
+  .pill.ok {
+    background: rgba(16, 185, 129, 0.14); border-color: rgba(52, 211, 153, 0.4); color: #34d399;
+  }
+  .pill.warn {
+    background: rgba(251, 191, 36, 0.14); border-color: rgba(251, 191, 36, 0.4); color: #fbbf24;
+  }
+  .proj-bar {
+    margin-top: 7px; padding: 6px 10px; border-radius: 9px;
+    background: rgba(15, 23, 42, 0.7); border: 1px solid var(--border);
+    display: flex; align-items: center; justify-content: space-between; gap: 8px; flex-wrap: wrap;
+    font-size: 11px;
+  }
+  .proj-check {
+    display: inline-flex; align-items: center; gap: 6px; margin: 0; cursor: pointer;
+    color: #e2e8f0; font-size: 11px; font-weight: 600;
+  }
+  .proj-check input[type="checkbox"] { width: auto; margin: 0; padding: 0; accent-color: #2563eb; }
+  .proj-status { font-size: 11px; color: var(--muted); }
+  .proj-status.ok { color: #34d399; }
+  .proj-status.warn { color: #fbbf24; }
   main {
-    flex: 1; overflow: hidden; display: flex; flex-direction: column;
-    padding: 12px 16px; gap: 10px;
+    flex: 1; overflow-y: auto; display: flex; flex-direction: column;
+    padding: 10px 16px; gap: 8px;
   }
   input, select {
-    width: 100%; padding: 8px 10px; border-radius: 10px;
+    width: 100%; padding: 7px 10px; border-radius: 9px;
     border: 1px solid var(--border); background: var(--card); color: var(--text);
     font-size: 12px; outline: none;
   }
   input:focus, select:focus { border-color: #3b82f6; }
-  label { display: block; font-size: 11px; font-weight: 600; color: #cbd5e1; margin-bottom: 4px; }
+  label { display: block; font-size: 11px; font-weight: 600; color: #cbd5e1; margin-bottom: 3px; }
   .orders-list {
-    flex: 1; overflow-y: auto; border: 1px solid var(--border);
-    border-radius: 12px; background: var(--card); padding: 6px; display: flex; flex-direction: column; gap: 5px;
+    flex: 1; min-height: 115px; max-height: 210px; overflow-y: auto;
+    border: 1px solid var(--border); border-radius: 11px; background: var(--card);
+    padding: 6px; display: flex; flex-direction: column; gap: 5px;
   }
   .order-item {
-    padding: 8px 10px; border-radius: 9px; border: 1px solid transparent;
+    padding: 7px 10px; border-radius: 8px; border: 1px solid transparent;
     cursor: pointer; transition: background .12s, border-color .12s;
   }
   .order-item:hover { background: rgba(148, 163, 184, 0.12); }
@@ -3328,59 +3358,112 @@ GCODE_ASSIGN_WINDOW_HTML = """<!doctype html>
   }
   .st-active { color: #60a5fa; font-size: 10px; font-weight: 700; }
   .st-open { color: #94a3b8; font-size: 10px; font-weight: 700; }
-  .status-msg { font-size: 11px; min-height: 16px; color: var(--muted); }
+  .grid-2 { display: grid; grid-template-columns: 1fr 1fr; gap: 8px; }
+  .hidden { display: none !important; }
+  .status-msg { font-size: 11px; min-height: 16px; color: var(--muted); line-height: 1.35; }
   .status-msg.ok { color: var(--ok); font-weight: 600; }
   .status-msg.err { color: var(--err); font-weight: 600; }
+  .profile-confirm {
+    padding: 7px 10px; border-radius: 9px;
+    background: rgba(16, 185, 129, 0.14); border: 1px solid rgba(52, 211, 153, 0.45);
+    color: #a7f3d0; font-size: 11px; font-weight: 600;
+  }
   footer {
-    padding: 12px 16px; background: var(--card); border-top: 1px solid var(--border);
+    padding: 11px 16px; background: var(--card); border-top: 1px solid var(--border);
     display: flex; align-items: center; justify-content: space-between; gap: 10px;
   }
+  .footer-right { display: flex; align-items: center; gap: 8px; }
   button {
     padding: 8px 14px; border-radius: 10px; border: 1px solid var(--border);
     font-size: 12px; font-weight: 600; cursor: pointer;
   }
   .btn-skip { background: #334155; color: #f8fafc; }
   .btn-skip:hover { background: #475569; }
+  .btn-slice { background: rgba(245, 158, 11, 0.18); border-color: rgba(251, 191, 36, 0.45); color: #fde68a; }
+  .btn-slice:hover { background: rgba(245, 158, 11, 0.28); }
   .btn-send { background: var(--accent); border-color: var(--accent); color: #fff; }
   .btn-send:hover { background: var(--accent-hover); }
   .btn-send:disabled { opacity: 0.45; cursor: not-allowed; }
+  .link-btn {
+    background: transparent; border: none; padding: 0 4px; color: #93c5fd;
+    font-size: 11px; font-weight: 600; cursor: pointer; text-decoration: underline;
+  }
 </style>
 </head>
 <body>
   <header>
     <div style="display:flex;align-items:center;justify-content:space-between;gap:8px;flex-wrap:wrap;">
-      <h1>⚡ ForgeBase · G-Code einem Auftrag zuordnen</h1>
-      <label style="margin:0;padding:4px 10px;border-radius:8px;border:1px solid rgba(148,163,184,0.3);background:#0f172a;color:#cbd5e1;font-size:11px;font-weight:600;cursor:pointer;">
-        Datei wählen (.gcode)
-        <input id="manualFileInput" type="file" accept=".gcode,.gco,.bgcode,.3mf" style="display:none;" />
-      </label>
+      <h1>⚡ ForgeBase · Fertigungspaket an Auftrag senden</h1>
+      <div class="header-actions">
+        <label class="file-pick-lbl" title="Geslicete G-Code oder .gcode.3mf manuell wählen">
+          📄 G-Code wählen
+          <input id="manualFileInput" type="file" accept=".gcode,.gco,.bgcode,.3mf" style="display:none;" />
+        </label>
+        <label class="file-pick-lbl" title="Vorbereitete Orca Projekt-.3mf manuell wählen">
+          📦 Projekt-.3mf wählen
+          <input id="manualProjectInput" type="file" accept=".3mf" style="display:none;" />
+        </label>
+      </div>
     </div>
-    <div id="fileMeta" class="meta">Lade G-Code-Infos…</div>
+    <div id="fileMeta" class="meta">Lade Slicer-Infos…</div>
+    <div class="proj-bar">
+      <label class="proj-check">
+        <input id="includeProjectChk" type="checkbox" checked />
+        <span>Projekt-.3mf mitsenden (Modell / CAD Daten + Profil-Steckbrief)</span>
+      </label>
+      <div style="display:flex;align-items:center;gap:6px;">
+        <span id="projectStatusText" class="proj-status">Prüfe Projekt-.3mf…</span>
+        <button id="clearManualProjBtn" type="button" class="link-btn hidden">Zurücksetzen</button>
+      </div>
+    </div>
   </header>
   <main>
     <div>
       <input id="searchInput" type="text" placeholder="Auftrag suchen (Nummer, Titel, Kunde, Drucker)…" />
     </div>
     <div id="ordersList" class="orders-list"></div>
-    <div>
-      <label for="posSelect">Position im Auftrag</label>
-      <select id="posSelect"></select>
-    </div>
-    <div style="display:grid;grid-template-columns:1fr 1fr;gap:8px;">
+
+    <div class="grid-2">
       <div>
-        <label for="filenameInput">G-Code Dateiname in ForgeBase</label>
+        <label for="posSelect">Position im Auftrag</label>
+        <select id="posSelect"></select>
+      </div>
+      <div>
+        <label for="folderSelect">Ziel-Ordner (Modell / CAD Daten)</label>
+        <select id="folderSelect"></select>
+      </div>
+    </div>
+
+    <div id="newFolderWrap" class="hidden">
+      <label for="newFolderInput">Neuer Modell-Ordner (wird direkt angelegt)</label>
+      <input id="newFolderInput" type="text" placeholder="z. B. Raumschiff, MiniKatze, Baugruppe A…" />
+    </div>
+
+    <div id="replaceWrap" class="hidden">
+      <label for="replaceSelect">Bestehende Fertigungsdatei ersetzen (optional · Rev. +1)</label>
+      <select id="replaceSelect"></select>
+    </div>
+
+    <div class="grid-2">
+      <div>
+        <label for="filenameInput">Dateiname (Fertigungsdaten)</label>
         <input id="filenameInput" type="text" placeholder="druckjob.gcode" />
       </div>
       <div>
-        <label for="noteInput">Notiz (optional)</label>
+        <label for="noteInput">Notiz / Revision (optional)</label>
         <input id="noteInput" type="text" placeholder="z. B. Platte 1, 0.2mm PLA Schwarz…" />
       </div>
     </div>
+
+    <div id="profileConfirmBox" class="profile-confirm hidden"></div>
     <div id="statusMsg" class="status-msg">Lade Aufträge aus ForgeBase…</div>
   </main>
   <footer>
     <button id="skipBtn" type="button" class="btn-skip">Kein Auftrag (Überspringen)</button>
-    <button id="sendBtn" type="button" class="btn-send" disabled>An Auftrag senden</button>
+    <div class="footer-right">
+      <button id="sliceBtn" type="button" class="btn-slice hidden">Platte slicen</button>
+      <button id="sendBtn" type="button" class="btn-send" disabled>An ForgeBase senden</button>
+    </div>
   </footer>
 
 <script>
@@ -3388,17 +3471,29 @@ GCODE_ASSIGN_WINDOW_HTML = """<!doctype html>
   let selectedOrderId = null;
   let busy = false;
   let currentPrinterModel = "";
+  let hasCapturedFile = false;
 
   const fileMetaEl = document.getElementById("fileMeta");
+  const projectStatusText = document.getElementById("projectStatusText");
+  const includeProjectChk = document.getElementById("includeProjectChk");
+  const clearManualProjBtn = document.getElementById("clearManualProjBtn");
   const searchInput = document.getElementById("searchInput");
   const ordersListEl = document.getElementById("ordersList");
   const posSelect = document.getElementById("posSelect");
+  const folderSelect = document.getElementById("folderSelect");
+  const newFolderWrap = document.getElementById("newFolderWrap");
+  const newFolderInput = document.getElementById("newFolderInput");
+  const replaceWrap = document.getElementById("replaceWrap");
+  const replaceSelect = document.getElementById("replaceSelect");
   const filenameInput = document.getElementById("filenameInput");
   const noteInput = document.getElementById("noteInput");
+  const profileConfirmBox = document.getElementById("profileConfirmBox");
   const statusMsg = document.getElementById("statusMsg");
   const skipBtn = document.getElementById("skipBtn");
+  const sliceBtn = document.getElementById("sliceBtn");
   const sendBtn = document.getElementById("sendBtn");
   const manualFileInput = document.getElementById("manualFileInput");
+  const manualProjectInput = document.getElementById("manualProjectInput");
 
   if (manualFileInput) {
     manualFileInput.addEventListener("change", (ev) => {
@@ -3416,6 +3511,45 @@ GCODE_ASSIGN_WINDOW_HTML = """<!doctype html>
       ev.target.value = "";
     });
   }
+
+  if (manualProjectInput) {
+    manualProjectInput.addEventListener("change", (ev) => {
+      const f = ev.target.files && ev.target.files[0];
+      if (!f) return;
+      const reader = new FileReader();
+      reader.onload = () => {
+        const res = String(reader.result || "");
+        const b64 = res.includes(",") ? res.split(",", 2)[1] : "";
+        if (b64 && window.orca) {
+          includeProjectChk.checked = true;
+          orca.postMessage({ type: "set_manual_project_3mf", filename: f.name, content_b64: b64 });
+        }
+      };
+      reader.readAsDataURL(f);
+      ev.target.value = "";
+    });
+  }
+
+  if (clearManualProjBtn) {
+    clearManualProjBtn.addEventListener("click", () => {
+      if (window.orca) orca.postMessage({ type: "clear_manual_project_3mf" });
+    });
+  }
+
+  if (sliceBtn) {
+    sliceBtn.addEventListener("click", () => {
+      if (window.orca) orca.postMessage({ type: "trigger_slice" });
+    });
+  }
+
+  function syncFolderUI() {
+    const isNew = folderSelect.value === "__new__";
+    newFolderWrap.classList.toggle("hidden", !isNew || !includeProjectChk.checked);
+    folderSelect.disabled = !includeProjectChk.checked;
+  }
+
+  folderSelect.addEventListener("change", syncFolderUI);
+  includeProjectChk.addEventListener("change", syncFolderUI);
 
   function fmtSize(bytes) {
     const b = Number(bytes || 0);
@@ -3453,7 +3587,8 @@ GCODE_ASSIGN_WINDOW_HTML = """<!doctype html>
     });
   }
 
-  function renderPositions(order) {
+  function renderOrderDetails(order) {
+    // 1. Positionen
     posSelect.innerHTML = "";
     const orderPrinters = getOrderPrinters(order);
     const optNone = document.createElement("option");
@@ -3462,18 +3597,67 @@ GCODE_ASSIGN_WINDOW_HTML = """<!doctype html>
       ? `— Ohne bestimmte Position (Geplant: ${orderPrinters.join(", ")}) —`
       : "— Ohne bestimmte Position (Kein Drucker geplant) —";
     posSelect.appendChild(optNone);
-    if (!order || !Array.isArray(order.positions)) return;
-    order.positions.forEach((p, idx) => {
+    if (order && Array.isArray(order.positions)) {
+      order.positions.forEach((p, idx) => {
+        const opt = document.createElement("option");
+        opt.value = String(p.id || "");
+        const num = "Pos. " + String(idx + 1).padStart(2, "0");
+        const plannedDev = String((p && p.device_name) || (order && order.device_name) || "").trim();
+        const devLabel = plannedDev ? ` · Drucker: ${plannedDev}` : "";
+        opt.textContent = `${num} · ${p.title || "Position"}${devLabel}`;
+        posSelect.appendChild(opt);
+      });
+      if (order.positions.length === 1) {
+        posSelect.value = String(order.positions[0].id || "");
+      }
+    }
+
+    // 2. Ziel-Ordner (Modell / CAD Daten)
+    const prevFolderVal = folderSelect.value;
+    folderSelect.innerHTML = "";
+    const optRoot = document.createElement("option");
+    optRoot.value = "";
+    optRoot.textContent = "— Allgemein / Unzugeordnet —";
+    folderSelect.appendChild(optRoot);
+
+    const folders = (order && Array.isArray(order.model_folders)) ? order.model_folders : [];
+    folders.forEach((fld) => {
       const opt = document.createElement("option");
-      opt.value = String(p.id || "");
-      const num = "Pos. " + String(idx + 1).padStart(2, "0");
-      const plannedDev = String((p && p.device_name) || (order && order.device_name) || "").trim();
-      const devLabel = plannedDev ? ` · Drucker: ${plannedDev}` : " · Drucker: Nicht geplant";
-      opt.textContent = `${num} · ${p.title || "Position"}${devLabel}`;
-      posSelect.appendChild(opt);
+      opt.value = String(fld.id);
+      opt.textContent = `📁 ${fld.name || ("Ordner #" + fld.id)}`;
+      folderSelect.appendChild(opt);
     });
-    if (order.positions.length === 1) {
-      posSelect.value = String(order.positions[0].id || "");
+
+    const optNew = document.createElement("option");
+    optNew.value = "__new__";
+    optNew.textContent = "+ Neuen Modell-Ordner anlegen…";
+    folderSelect.appendChild(optNew);
+
+    if (prevFolderVal && Array.from(folderSelect.options).some((o) => o.value === prevFolderVal)) {
+      folderSelect.value = prevFolderVal;
+    } else {
+      folderSelect.value = "";
+    }
+    syncFolderUI();
+
+    // 3. Bestehende Fertigungsdateien zum optionalen Ersetzen (Rev. +1)
+    const mfgFiles = (order && Array.isArray(order.manufacturing_files)) ? order.manufacturing_files : [];
+    replaceSelect.innerHTML = "";
+    const optNewFile = document.createElement("option");
+    optNewFile.value = "";
+    optNewFile.textContent = "— Als neue Fertigungsdatei anlegen (Rev. 1) —";
+    replaceSelect.appendChild(optNewFile);
+    if (mfgFiles.length > 0) {
+      mfgFiles.forEach((mf) => {
+        const opt = document.createElement("option");
+        opt.value = String(mf.id);
+        const rev = Number(mf.revision || 1);
+        opt.textContent = `↻ ${mf.original_name} (aktuell Rev. ${rev} → Rev. ${rev + 1})`;
+        replaceSelect.appendChild(opt);
+      });
+      replaceWrap.classList.remove("hidden");
+    } else {
+      replaceWrap.classList.add("hidden");
     }
   }
 
@@ -3488,14 +3672,14 @@ GCODE_ASSIGN_WINDOW_HTML = """<!doctype html>
     });
     if (filtered.length === 0) {
       const empty = document.createElement("div");
-      empty.style.padding = "16px";
+      empty.style.padding = "14px";
       empty.style.textAlign = "center";
       empty.style.fontSize = "12px";
       empty.style.color = "#94a3b8";
       empty.textContent = allOrders.length === 0 ? "Keine aktiven/offenen Aufträge gefunden." : "Keine Treffer.";
       ordersListEl.appendChild(empty);
       selectedOrderId = null;
-      renderPositions(null);
+      renderOrderDetails(null);
       sendBtn.disabled = true;
       return;
     }
@@ -3530,7 +3714,12 @@ GCODE_ASSIGN_WINDOW_HTML = """<!doctype html>
         : "🖨 Geplant: Nicht festgelegt";
       sub.appendChild(printerTag);
       const posCount = Array.isArray(o.positions) ? o.positions.length : 0;
-      const infoTxt = [o.customer_name, `${posCount} Pos.`].filter(Boolean).join(" · ");
+      const fldCount = Array.isArray(o.model_folders) ? o.model_folders.length : 0;
+      const infoTxt = [
+        o.customer_name,
+        `${posCount} Pos.`,
+        fldCount > 0 ? `${fldCount} Ordner` : ""
+      ].filter(Boolean).join(" · ");
       if (infoTxt) {
         const infoSpan = document.createElement("span");
         infoSpan.textContent = infoTxt;
@@ -3540,27 +3729,53 @@ GCODE_ASSIGN_WINDOW_HTML = """<!doctype html>
       ordersListEl.appendChild(div);
     });
     const current = filtered.find((o) => o.id === selectedOrderId) || null;
-    renderPositions(current);
-    sendBtn.disabled = busy || !current;
+    renderOrderDetails(current);
+    sendBtn.disabled = busy || !current || !hasCapturedFile;
   }
 
   searchInput.addEventListener("input", renderOrders);
   skipBtn.addEventListener("click", () => {
     if (window.orca && typeof orca.close === "function") orca.close();
   });
+
   sendBtn.addEventListener("click", () => {
     if (busy || !selectedOrderId) return;
+    if (!hasCapturedFile) {
+      statusMsg.className = "status-msg err";
+      statusMsg.textContent = "Bitte zuerst die Platte in OrcaSlicer slicen (oder oben eine G-Code-Datei wählen).";
+      return;
+    }
+    const wantProject = Boolean(includeProjectChk.checked);
+    const rawFolder = wantProject ? (folderSelect.value || "") : "";
+    const newFolderName = (wantProject && rawFolder === "__new__") ? (newFolderInput.value || "").trim() : "";
+    if (wantProject && rawFolder === "__new__" && !newFolderName) {
+      statusMsg.className = "status-msg err";
+      statusMsg.textContent = "Bitte einen Namen für den neuen Modell-Ordner eingeben.";
+      newFolderInput.focus();
+      return;
+    }
+    const folderId = (wantProject && rawFolder && rawFolder !== "__new__") ? rawFolder : "";
+    const replaceFileId = replaceSelect ? (replaceSelect.value || "") : "";
+
     busy = true;
     sendBtn.disabled = true;
-    sendBtn.textContent = "Wird hochgeladen…";
+    sendBtn.textContent = "Exportiere & sende…";
+    profileConfirmBox.classList.add("hidden");
     statusMsg.className = "status-msg";
-    statusMsg.textContent = "Lade G-Code in ForgeBase hoch…";
+    statusMsg.textContent = wantProject
+      ? "Erzeuge temporäre Projekt-.3mf & lade Fertigungspaket an ForgeBase hoch…"
+      : "Lade Fertigungsdatei an ForgeBase hoch…";
+
     orca.postMessage({
-      type: "upload_gcode",
+      type: "upload_bundle",
       order_id: selectedOrderId,
       position_id: posSelect.value || "",
+      folder_id: folderId,
+      new_folder_name: newFolderName,
+      replace_file_id: replaceFileId,
+      include_project: wantProject,
       filename: (filenameInput && filenameInput.value ? filenameInput.value : "").trim(),
-      notes: (noteInput.value || "").trim()
+      note: (noteInput.value || "").trim()
     });
   });
 
@@ -3570,12 +3785,13 @@ GCODE_ASSIGN_WINDOW_HTML = """<!doctype html>
       if (msg.type === "gcode_state") {
         busy = Boolean(msg.busy);
         const f = msg.file || null;
+        hasCapturedFile = Boolean(f);
         fileMetaEl.innerHTML = "";
         if (f) {
           currentPrinterModel = String((f.meta && f.meta.printer_model) || "").trim();
-          const addPill = (txt) => {
+          const addPill = (txt, cls) => {
             const s = document.createElement("span");
-            s.className = "pill";
+            s.className = "pill" + (cls ? (" " + cls) : "");
             s.textContent = txt;
             fileMetaEl.appendChild(s);
           };
@@ -3589,40 +3805,57 @@ GCODE_ASSIGN_WINDOW_HTML = """<!doctype html>
           if (f.meta && f.meta.printer_model) addPill(f.meta.printer_model);
         } else {
           currentPrinterModel = "";
-          const diag = msg.diag || {};
-          const diagParts = [];
-          diagParts.push("Pipeline: " + (diag.slicing_cap_registered ? "aktiv" : "nicht verfügbar"));
-          if (diag.last_step_seen) diagParts.push("Step: " + diag.last_step_seen);
-          if (diag.last_lifecycle_event) diagParts.push("Event: " + diag.last_lifecycle_event);
-          if (diag.last_ctx_info) diagParts.push(diag.last_ctx_info);
-          if (diag.last_capture_error) diagParts.push("Fehler: " + diag.last_capture_error);
-          fileMetaEl.textContent =
-            "Kein geslicter G-Code erfasst — wähle oben rechts eine Datei oder slice neu. (" +
-            diagParts.join(" · ") +
-            ")";
+          const s = document.createElement("span");
+          s.className = "pill warn";
+          s.textContent = "Platte noch nicht geslicet";
+          fileMetaEl.appendChild(s);
+          const hint = document.createElement("span");
+          hint.textContent = "Bitte zuerst in OrcaSlicer slicen oder oben rechts G-Code wählen.";
+          fileMetaEl.appendChild(hint);
         }
+
+        if (sliceBtn) {
+          sliceBtn.classList.toggle("hidden", hasCapturedFile || !msg.can_slice);
+        }
+
+        const proj = msg.project || null;
+        if (proj) {
+          projectStatusText.textContent = proj.label || "";
+          projectStatusText.className = "proj-status" + (
+            !proj.available ? "" : (proj.dirty ? " warn" : " ok")
+          );
+          clearManualProjBtn.classList.toggle("hidden", proj.mode !== "manual");
+        }
+
         if (Array.isArray(msg.orders)) {
           allOrders = msg.orders;
           renderOrders();
         }
+
         if (msg.error) {
           statusMsg.className = "status-msg err";
           statusMsg.textContent = msg.error;
-          sendBtn.textContent = "An Auftrag senden";
-          sendBtn.disabled = !selectedOrderId || !f;
+          sendBtn.textContent = "An ForgeBase senden";
+          sendBtn.disabled = !selectedOrderId || !hasCapturedFile;
         } else if (msg.notice) {
           statusMsg.className = "status-msg ok";
           statusMsg.textContent = msg.notice;
+          if (msg.profile_label) {
+            profileConfirmBox.textContent = "🏷 Profil-Steckbrief: " + msg.profile_label;
+            profileConfirmBox.classList.remove("hidden");
+          }
           if (msg.done && window.orca && typeof orca.close === "function") {
-            setTimeout(() => orca.close(), 900);
+            setTimeout(() => orca.close(), 2200);
           }
         } else if (!busy) {
           statusMsg.className = "status-msg";
-          statusMsg.textContent = allOrders.length > 0
-            ? "Auftrag & Position wählen oder überspringen."
-            : "Keine offenen/aktiven Aufträge gefunden.";
-          sendBtn.textContent = "An Auftrag senden";
-          sendBtn.disabled = !selectedOrderId || !f;
+          statusMsg.textContent = !hasCapturedFile
+            ? "Voraussetzung: Platte slicen (oder G-Code wählen), danach Auftrag auswählen."
+            : (allOrders.length > 0
+                ? "Auftrag, Position & optional Ziel-Ordner wählen und an ForgeBase senden."
+                : "Keine offenen/aktiven Aufträge gefunden.");
+          sendBtn.textContent = "An ForgeBase senden";
+          sendBtn.disabled = !selectedOrderId || !hasCapturedFile;
         }
       }
     });
@@ -3741,10 +3974,48 @@ class ForgeBasePage(orca.pages.PagesPluginCapabilityBase):
                     _CAPTURED_GCODE["prompted"] = True
         return opened
 
+    def _track_project_lifecycle_event(self, event, ctx=None):
+        """Track the active OrcaSlicer project .3mf path from project lifecycle events."""
+        evt_enum = getattr(orca, "LifecycleEvent", None)
+        if evt_enum is None:
+            return
+        new_proj = getattr(evt_enum, "NewProject", None)
+        closed_proj = getattr(evt_enum, "ProjectClosed", None)
+        opened_proj = getattr(evt_enum, "ProjectOpened", None)
+        after_save = getattr(evt_enum, "ProjectAfterSave", None)
+        before_save = getattr(evt_enum, "ProjectBeforeSave", None)
+
+        if event in (new_proj, closed_proj) and event is not None:
+            with _CAPTURED_GCODE_LOCK:
+                _ACTIVE_PROJECT_STATE["path"] = ""
+                _ACTIVE_PROJECT_STATE["manual_bytes"] = None
+                _ACTIVE_PROJECT_STATE["manual_filename"] = ""
+                _ACTIVE_PROJECT_STATE["last_event"] = str(event)
+            return
+
+        if event in (opened_proj, after_save, before_save) and event is not None:
+            found_path = ""
+            if ctx is not None:
+                for attr in ("path", "file_path", "project_path", "output_path", "name"):
+                    val = getattr(ctx, attr, None)
+                    if not val:
+                        continue
+                    sval = str(val).strip()
+                    if sval.lower().endswith(".3mf") and os.path.isfile(sval):
+                        found_path = sval
+                        break
+            if not found_path:
+                found_path = _get_orca_plater_project_path()
+            with _CAPTURED_GCODE_LOCK:
+                if found_path:
+                    _ACTIVE_PROJECT_STATE["path"] = found_path
+                _ACTIVE_PROJECT_STATE["last_event"] = str(event)
+
     def on_lifecycle_event(self, event, ctx=None):
-        """Automatically open the G-Code -> Order assignment popup after slicing, export or upload finishes."""
+        """Automatically open the ForgeBase export popup after slicing, export or upload finishes."""
         self._ensure_state()
         _GCODE_DIAG["last_lifecycle_event"] = str(event)
+        self._track_project_lifecycle_event(event, ctx)
         _try_capture_gcode_from_lifecycle_ctx(ctx)
         evt_enum = getattr(orca, "LifecycleEvent", None)
         if evt_enum is None:
@@ -4652,7 +4923,7 @@ class ForgeBasePage(orca.pages.PagesPluginCapabilityBase):
         handle_box = [None]
         handle_box[0] = create_win(
             html=GCODE_ASSIGN_WINDOW_HTML,
-            title="ForgeBase – G-Code einem Auftrag zuordnen",
+            title="ForgeBase – Fertigungspaket an Auftrag senden",
             on_message=self.handle_gcode_assign_message,
             on_close=lambda: self._on_gcode_close(handle_box[0]),
         )
@@ -4682,6 +4953,233 @@ class ForgeBasePage(orca.pages.PagesPluginCapabilityBase):
                 "meta": dict(_CAPTURED_GCODE.get("meta") or {}),
                 "captured_at": _CAPTURED_GCODE.get("captured_at") or "",
             }
+
+    def _get_project_3mf_summary(self) -> dict:
+        """Inspect available Projekt-.3mf source (call on UI thread when possible)."""
+        with _CAPTURED_GCODE_LOCK:
+            manual_bytes = _ACTIVE_PROJECT_STATE.get("manual_bytes")
+            manual_name = str(_ACTIVE_PROJECT_STATE.get("manual_filename") or "").strip()
+            cap_bytes = (_CAPTURED_GCODE or {}).get("bytes")
+            cap_name = str((_CAPTURED_GCODE or {}).get("filename") or "").strip()
+
+        if manual_bytes:
+            return {
+                "available": True,
+                "mode": "manual",
+                "filename": manual_name or "projekt.3mf",
+                "size": len(manual_bytes),
+                "dirty": False,
+                "label": f"Manuell gewählt: {manual_name or 'projekt.3mf'}",
+            }
+
+        active_path = _get_orca_plater_project_path()
+        dirty = _is_orca_project_dirty()
+        if active_path:
+            base_name = os.path.basename(active_path)
+            try:
+                sz = os.path.getsize(active_path)
+            except Exception:
+                sz = 0
+            return {
+                "available": True,
+                "mode": "saved_project",
+                "filename": base_name,
+                "size": sz,
+                "dirty": bool(dirty),
+                "label": (
+                    f"Aktives Projekt: {base_name} (ungespeicherte Änderungen – Strg+S empfohlen)"
+                    if dirty
+                    else f"Aktives Projekt: {base_name}"
+                ),
+            }
+
+        if cap_bytes and cap_name.lower().endswith(".gcode.3mf"):
+            has_geom, has_cfg = _inspect_3mf_zip_bytes(cap_bytes)
+            if has_geom and has_cfg:
+                stem = cap_name[:-10] or "projekt"
+                return {
+                    "available": True,
+                    "mode": "from_gcode_3mf",
+                    "filename": f"{stem}.3mf",
+                    "size": len(cap_bytes),
+                    "dirty": False,
+                    "label": f"Auto-Kopie aus {cap_name}",
+                }
+
+        if _has_orca_model_objects():
+            base_stem = _extract_orca_input_base_name() or "orca_projekt"
+            return {
+                "available": True,
+                "mode": "host_export",
+                "filename": f"{base_stem}.3mf",
+                "size": 0,
+                "dirty": bool(dirty),
+                "label": f"Auto-Export aus aktuellem Orca-Stand ({base_stem}.3mf)",
+            }
+
+        return {
+            "available": False,
+            "mode": "none",
+            "filename": "",
+            "size": 0,
+            "dirty": False,
+            "label": "Keine Projekt-.3mf erkannt (optional oben rechts wählen)",
+        }
+
+    def _can_trigger_orca_slice(self) -> bool:
+        """Check whether OrcaSlicer's host exposes a callable slicing trigger."""
+        try:
+            host = getattr(orca, "host", None)
+            if host is None:
+                return False
+            plater_fn = getattr(host, "plater", None)
+            plater = plater_fn() if callable(plater_fn) else plater_fn
+            if plater is None:
+                return False
+            return any(
+                callable(getattr(plater, m, None))
+                for m in ("slice_all", "slice_current_plate", "slice", "do_slice")
+            )
+        except Exception:
+            return False
+
+    def _try_trigger_orca_slice(self) -> tuple[bool, str]:
+        """Attempt to trigger slicing on the UI thread if supported by the current Orca host."""
+        try:
+            host = getattr(orca, "host", None)
+            if host is None:
+                return False, "orca.host nicht verfügbar."
+            plater_fn = getattr(host, "plater", None)
+            plater = plater_fn() if callable(plater_fn) else plater_fn
+            if plater is None:
+                return False, "Plater nicht verfügbar."
+            for m_name in ("slice_current_plate", "slice_all", "slice", "do_slice"):
+                fn = getattr(plater, m_name, None)
+                if callable(fn):
+                    fn()
+                    return True, "Slicen wurde angestoßen – bitte warten, bis der G-Code erfasst ist."
+            return False, "Bitte in OrcaSlicer direkt auf „Platte slicen“ klicken."
+        except Exception as exc:
+            return False, f"Slicen konnte nicht automatisch angestoßen werden: {exc}"
+
+    def _prepare_bundle_temp_files_on_ui_thread(
+        self,
+        custom_sliced_filename: str = "",
+        include_project_3mf: bool = True,
+    ) -> dict:
+        """
+        Validate that sliced output exists and stage both `sliced_file` and (optionally)
+        a copy of the prepared `project_file` (.3mf) inside a fresh temporary directory.
+        Must run on the UI thread; never overwrites the user's open project path.
+        """
+        with _CAPTURED_GCODE_LOCK:
+            cap = dict(_CAPTURED_GCODE) if _CAPTURED_GCODE else None
+            manual_proj_bytes = _ACTIVE_PROJECT_STATE.get("manual_bytes")
+            manual_proj_name = str(_ACTIVE_PROJECT_STATE.get("manual_filename") or "").strip()
+
+        if not cap or not cap.get("bytes"):
+            raise ForgeBaseApiError(
+                "Die aktuelle Platte ist noch nicht geslicet. Bitte zuerst in OrcaSlicer auf „Platte slicen“ klicken (oder oben eine .gcode / .gcode.3mf wählen)."
+            )
+
+        sliced_bytes: bytes = cap["bytes"]
+        sliced_name = str(custom_sliced_filename or cap.get("filename") or "druckjob.gcode").strip()
+        sliced_name = os.path.basename(sliced_name) or "druckjob.gcode"
+        if not sliced_name.lower().endswith((".gcode", ".gco", ".bgcode", ".gcode.3mf")):
+            if sliced_name.lower().endswith(".3mf"):
+                sliced_name = sliced_name[:-4] + ".gcode.3mf"
+            else:
+                sliced_name += ".gcode"
+
+        if len(sliced_bytes) > MAX_BUNDLE_FILE_BYTES:
+            raise ForgeBaseApiError("Die geslicete Datei überschreitet das Limit von 250 MB.")
+
+        tmp_dir = tempfile.mkdtemp(prefix="forgebase_bundle_")
+        sliced_path = ""
+        project_path = ""
+        project_name = ""
+        project_source = "none"
+
+        try:
+            safe_sliced_disk = re.sub(r"[^A-Za-z0-9._-]+", "_", sliced_name)[:120] or "druckjob.gcode"
+            sliced_path = os.path.join(tmp_dir, safe_sliced_disk)
+            with open(sliced_path, "wb") as fh:
+                fh.write(sliced_bytes)
+
+            if include_project_3mf:
+                base_stem = (
+                    sliced_name[:-10]
+                    if sliced_name.lower().endswith(".gcode.3mf")
+                    else os.path.splitext(sliced_name)[0]
+                )
+                orca_base = _extract_orca_input_base_name()
+                default_proj_stem = re.sub(r"[^A-Za-z0-9._-]+", "_", (orca_base or base_stem or "projekt"))[:80] or "projekt"
+                candidate_proj_path = os.path.join(tmp_dir, f"{default_proj_stem}.3mf")
+
+                # 1. Manuell im Dialog ausgewählte Projekt-.3mf
+                if manual_proj_bytes:
+                    proj_disk_name = re.sub(r"[^A-Za-z0-9._-]+", "_", os.path.basename(manual_proj_name or f"{default_proj_stem}.3mf"))[:120]
+                    if not proj_disk_name.lower().endswith(".3mf"):
+                        proj_disk_name += ".3mf"
+                    candidate_proj_path = os.path.join(tmp_dir, proj_disk_name)
+                    with open(candidate_proj_path, "wb") as fh:
+                        fh.write(manual_proj_bytes)
+                    project_path = candidate_proj_path
+                    project_name = os.path.basename(manual_proj_name or proj_disk_name)
+                    project_source = "manual"
+                else:
+                    # 2. Native Projekt-Speicher-/Export-Kopie von OrcaSlicer (ohne Projektpfad zu überschreiben)
+                    ok_native, native_info = _try_export_native_project_3mf_copy(candidate_proj_path)
+                    _GCODE_DIAG["last_project_export_info"] = native_info
+                    if ok_native:
+                        project_path = candidate_proj_path
+                        project_name = f"{orca_base or base_stem or 'projekt'}.3mf"
+                        project_source = native_info
+                    else:
+                        # 3. Kopie der aktuell geöffneten/gespeicherten Projekt-.3mf (inkl. Live-Settings-Merge bei dirty)
+                        active_proj_path = _get_orca_plater_project_path()
+                        if active_proj_path and os.path.isfile(active_proj_path):
+                            dirty = _is_orca_project_dirty()
+                            live_cfg = _extract_live_project_settings_dict() if dirty else None
+                            if _patch_project_3mf_copy_settings(active_proj_path, candidate_proj_path, live_cfg=live_cfg):
+                                with open(candidate_proj_path, "rb") as fh:
+                                    has_geom, _ = _inspect_3mf_zip_bytes(fh.read())
+                                if has_geom:
+                                    project_path = candidate_proj_path
+                                    project_name = os.path.basename(active_proj_path)
+                                    project_source = "saved_project_copy+live_cfg" if live_cfg else "saved_project_copy"
+
+                        # 4. Falls geslicete Datei selbst eine .gcode.3mf ist -> Projekt-.3mf ableiten
+                        if not project_path and sliced_name.lower().endswith(".gcode.3mf"):
+                            if _derive_project_3mf_from_sliced_3mf(sliced_bytes, candidate_proj_path):
+                                project_path = candidate_proj_path
+                                project_name = f"{orca_base or base_stem or 'projekt'}.3mf"
+                                project_source = "derived_from_gcode_3mf"
+
+                        # 5. Fallback: Direkt aus orca.host.model() + orca.host.preset_bundle() erzeugen
+                        if not project_path:
+                            ok_host, host_info = _build_project_3mf_from_orca_host(candidate_proj_path)
+                            _GCODE_DIAG["last_project_export_info"] = host_info
+                            if ok_host:
+                                project_path = candidate_proj_path
+                                project_name = f"{orca_base or base_stem or 'projekt'}.3mf"
+                                project_source = host_info
+
+                if project_path and os.path.isfile(project_path):
+                    if os.path.getsize(project_path) > MAX_BUNDLE_FILE_BYTES:
+                        raise ForgeBaseApiError("Die Projekt-.3mf überschreitet das Limit von 250 MB.")
+
+            return {
+                "tmp_dir": tmp_dir,
+                "sliced_path": sliced_path,
+                "sliced_name": sliced_name,
+                "project_path": project_path,
+                "project_name": project_name,
+                "project_source": project_source,
+            }
+        except Exception:
+            shutil.rmtree(tmp_dir, ignore_errors=True)
+            raise
 
     def _worker_load_gcode_orders(self, cfg: dict):
         try:
@@ -4721,6 +5219,32 @@ class ForgeBasePage(orca.pages.PagesPluginCapabilityBase):
                                 p_copy["device_name"] = p_dev
                             enriched_pos.append(p_copy)
                     o["positions"] = enriched_pos
+
+                # Modell-Ordner (für folder_id-Auswahl im Dialog)
+                raw_folders = o.get("model_folders")
+                o["model_folders"] = [
+                    {
+                        "id": f.get("id"),
+                        "name": str(f.get("name") or f"Ordner #{f.get('id')}").strip(),
+                        "position_id": f.get("position_id") or "",
+                    }
+                    for f in (raw_folders if isinstance(raw_folders, list) else [])
+                    if isinstance(f, dict) and f.get("id") is not None
+                ]
+
+                # Bestehende Fertigungsdateien (für optionales replace_file_id)
+                raw_files = o.get("model_files")
+                o["manufacturing_files"] = [
+                    {
+                        "id": str(mf.get("id") or ""),
+                        "original_name": str(mf.get("original_name") or mf.get("filename") or "Fertigungsdatei"),
+                        "revision": int(mf.get("revision") or 1),
+                        "position_id": str(mf.get("position_id") or ""),
+                    }
+                    for mf in (raw_files if isinstance(raw_files, list) else [])
+                    if isinstance(mf, dict) and mf.get("id") and mf.get("file_role") == "manufacturing"
+                ]
+
                 o["planned_printers"] = extract_order_planned_printers(o, device_by_id)
                 filtered.append(o)
 
@@ -4728,6 +5252,8 @@ class ForgeBasePage(orca.pages.PagesPluginCapabilityBase):
             payload = {
                 "type": "gcode_state",
                 "file": self._get_captured_file_summary(),
+                "project": getattr(self, "_cached_project_summary", None),
+                "can_slice": bool(getattr(self, "_cached_can_slice", False)),
                 "diag": dict(_GCODE_DIAG),
                 "orders": filtered,
                 "busy": False,
@@ -4737,6 +5263,8 @@ class ForgeBasePage(orca.pages.PagesPluginCapabilityBase):
             payload = {
                 "type": "gcode_state",
                 "file": self._get_captured_file_summary(),
+                "project": getattr(self, "_cached_project_summary", None),
+                "can_slice": bool(getattr(self, "_cached_can_slice", False)),
                 "diag": dict(_GCODE_DIAG),
                 "orders": [],
                 "busy": False,
@@ -4746,47 +5274,113 @@ class ForgeBasePage(orca.pages.PagesPluginCapabilityBase):
             self._gcode_pending.append(payload)
             self._gcode_busy = False
 
-    def _worker_upload_gcode(self, cfg: dict, order_id: int, position_id: str, notes: str, custom_filename: str = ""):
+    def _worker_upload_bundle(
+        self,
+        cfg: dict,
+        order_id: int,
+        staged: dict,
+        position_id: str = "",
+        folder_id: str = "",
+        new_folder_name: str = "",
+        replace_file_id: str = "",
+        note: str = "",
+    ):
+        tmp_dir = str(staged.get("tmp_dir") or "")
+        sliced_path = str(staged.get("sliced_path") or "")
+        sliced_name = str(staged.get("sliced_name") or "druckjob.gcode")
+        project_path = str(staged.get("project_path") or "")
+        project_name = str(staged.get("project_name") or "")
         try:
-            with _CAPTURED_GCODE_LOCK:
-                cap = dict(_CAPTURED_GCODE) if _CAPTURED_GCODE else None
-            if not cap or not cap.get("bytes"):
-                raise ForgeBaseApiError("Kein geslicter G-Code im Zwischenspeicher vorhanden.")
-            upload_name = str(custom_filename or cap["filename"] or "druckjob.gcode").strip()
-            if not upload_name.lower().endswith((".gcode", ".gco", ".bgcode", ".3mf")):
-                upload_name += ".gcode"
+            if not sliced_path or not os.path.isfile(sliced_path):
+                raise ForgeBaseApiError("Temporäre geslicete Datei nicht gefunden.")
+
+            with open(sliced_path, "rb") as fh:
+                sliced_bytes = fh.read()
+            upload_files: list[tuple[str, str, bytes]] = [
+                ("sliced_file", sliced_name, sliced_bytes)
+            ]
+
+            sent_project = False
+            if project_path and os.path.isfile(project_path):
+                with open(project_path, "rb") as fh:
+                    proj_bytes = fh.read()
+                if proj_bytes:
+                    upload_files.append(("project_file", project_name or "projekt.3mf", proj_bytes))
+                    sent_project = True
+
+            fields = {}
+            if position_id:
+                fields["position_id"] = position_id
+            if new_folder_name:
+                fields["new_folder_name"] = new_folder_name
+            elif folder_id:
+                fields["folder_id"] = folder_id
+            if replace_file_id:
+                fields["replace_file_id"] = replace_file_id
+            if note:
+                fields["note"] = note
+
             base = normalize_server_url(cfg.get("server_url") or "")
             token = str(cfg.get("access_token") or "")
-            res = http_multipart_upload(
-                f"{base}/api/orders/{int(order_id)}/files",
+            res = http_multipart_bundle_upload(
+                f"{base}/api/orders/{int(order_id)}/manufacturing-bundle",
                 token=token,
-                file_bytes=cap["bytes"],
-                filename=upload_name,
-                fields={"position_id": position_id or "", "notes": notes or ""},
-                timeout=90.0,
+                files=upload_files,
+                fields=fields,
+                timeout=180.0,
             )
-            order_num = ""
-            if isinstance(res, dict) and isinstance(res.get("order"), dict):
-                order_num = str(res["order"].get("order_number") or "")
+
+            rev = int(res.get("revision") or 1) if isinstance(res, dict) else 1
+            order_num = str(res.get("order_number") or f"#{order_id}") if isinstance(res, dict) else f"#{order_id}"
+            profile_label = ""
+            if isinstance(res, dict):
+                profile_label = str(res.get("profile_label") or "").strip()
+                if not profile_label and isinstance(res.get("profile_signature"), dict):
+                    profile_label = str(res["profile_signature"].get("display_label") or "").strip()
+
+            parts = [f"✓ An {order_num} gesendet (Rev. {rev})"]
+            if sent_project:
+                parts.append("Fertigungsdaten + Projekt-.3mf")
+            if profile_label:
+                parts.append(f"Profil: {profile_label}")
+
             payload = {
                 "type": "gcode_state",
                 "file": self._get_captured_file_summary(),
+                "project": getattr(self, "_cached_project_summary", None),
+                "can_slice": bool(getattr(self, "_cached_can_slice", False)),
                 "busy": False,
                 "done": True,
-                "notice": f"✓ G-Code erfolgreich in Auftrag {order_num or ('#' + str(order_id))} (Fertigungsdaten) gespeichert!",
+                "profile_label": profile_label,
+                "notice": " · ".join(parts),
                 "error": "",
             }
         except Exception as exc:
             payload = {
                 "type": "gcode_state",
                 "file": self._get_captured_file_summary(),
+                "project": getattr(self, "_cached_project_summary", None),
+                "can_slice": bool(getattr(self, "_cached_can_slice", False)),
                 "busy": False,
                 "done": False,
                 "error": str(exc),
             }
-        with self._gcode_lock:
-            self._gcode_pending.append(payload)
-            self._gcode_busy = False
+        finally:
+            # Beide temporären Dateien sowie das Temp-Verzeichnis immer zuverlässig aufräumen
+            for p in (sliced_path, project_path):
+                if p and os.path.exists(p):
+                    try:
+                        os.remove(p)
+                    except Exception:
+                        pass
+            if tmp_dir and os.path.isdir(tmp_dir):
+                try:
+                    shutil.rmtree(tmp_dir, ignore_errors=True)
+                except Exception:
+                    pass
+            with self._gcode_lock:
+                self._gcode_pending.append(payload)
+                self._gcode_busy = False
 
     def handle_gcode_assign_message(self, data):
         self._ensure_state()
@@ -4803,11 +5397,15 @@ class ForgeBasePage(orca.pages.PagesPluginCapabilityBase):
 
         cfg = self._read_cfg()
         if msg_type == "ready":
+            self._cached_project_summary = self._get_project_3mf_summary()
+            self._cached_can_slice = self._can_trigger_orca_slice()
             if not (cfg.get("server_url") and cfg.get("access_token")):
                 self._push_gcode_state(
                     {
                         "type": "gcode_state",
                         "file": self._get_captured_file_summary(),
+                        "project": self._cached_project_summary,
+                        "can_slice": self._cached_can_slice,
                         "orders": [],
                         "busy": False,
                         "error": "Bitte zuerst in ForgeBase einloggen (⚙ Konfigurieren).",
@@ -4822,6 +5420,8 @@ class ForgeBasePage(orca.pages.PagesPluginCapabilityBase):
                 {
                     "type": "gcode_state",
                     "file": self._get_captured_file_summary(),
+                    "project": self._cached_project_summary,
+                    "can_slice": self._cached_can_slice,
                     "orders": [],
                     "busy": True,
                     "error": "",
@@ -4834,6 +5434,23 @@ class ForgeBasePage(orca.pages.PagesPluginCapabilityBase):
             ).start()
             return
 
+        if msg_type == "trigger_slice":
+            ok, msg = self._try_trigger_orca_slice()
+            self._cached_project_summary = self._get_project_3mf_summary()
+            self._push_gcode_state(
+                {
+                    "type": "gcode_state",
+                    "file": self._get_captured_file_summary(),
+                    "project": self._cached_project_summary,
+                    "can_slice": self._can_trigger_orca_slice(),
+                    "diag": dict(_GCODE_DIAG),
+                    "busy": False,
+                    "notice": msg if ok else "",
+                    "error": "" if ok else msg,
+                }
+            )
+            return
+
         if msg_type == "set_manual_gcode":
             b64 = str(data.get("content_b64") or "")
             fname = str(data.get("filename") or "druckjob.gcode")
@@ -4843,10 +5460,13 @@ class ForgeBasePage(orca.pages.PagesPluginCapabilityBase):
                     with _CAPTURED_GCODE_LOCK:
                         if _CAPTURED_GCODE:
                             _CAPTURED_GCODE["prompted"] = True
+                    self._cached_project_summary = self._get_project_3mf_summary()
                     self._push_gcode_state(
                         {
                             "type": "gcode_state",
                             "file": self._get_captured_file_summary(),
+                            "project": self._cached_project_summary,
+                            "can_slice": self._can_trigger_orca_slice(),
                             "diag": dict(_GCODE_DIAG),
                             "busy": False,
                             "error": "",
@@ -4857,6 +5477,8 @@ class ForgeBasePage(orca.pages.PagesPluginCapabilityBase):
                     {
                         "type": "gcode_state",
                         "file": self._get_captured_file_summary(),
+                        "project": self._get_project_3mf_summary(),
+                        "can_slice": self._can_trigger_orca_slice(),
                         "diag": dict(_GCODE_DIAG),
                         "busy": False,
                         "error": f"Datei konnte nicht gelesen werden: {exc}",
@@ -4864,20 +5486,113 @@ class ForgeBasePage(orca.pages.PagesPluginCapabilityBase):
                 )
             return
 
-        if msg_type == "upload_gcode":
+        if msg_type == "set_manual_project_3mf":
+            b64 = str(data.get("content_b64") or "")
+            fname = str(data.get("filename") or "projekt.3mf")
+            try:
+                raw_bytes = base64.b64decode(b64)
+                has_geom, _ = _inspect_3mf_zip_bytes(raw_bytes)
+                if not has_geom:
+                    raise ForgeBaseApiError("Die gewählte .3mf enthält keine gültige 3D-Geometrie.")
+                with _CAPTURED_GCODE_LOCK:
+                    _ACTIVE_PROJECT_STATE["manual_bytes"] = raw_bytes
+                    _ACTIVE_PROJECT_STATE["manual_filename"] = os.path.basename(fname) or "projekt.3mf"
+                self._cached_project_summary = self._get_project_3mf_summary()
+                self._push_gcode_state(
+                    {
+                        "type": "gcode_state",
+                        "file": self._get_captured_file_summary(),
+                        "project": self._cached_project_summary,
+                        "can_slice": self._can_trigger_orca_slice(),
+                        "diag": dict(_GCODE_DIAG),
+                        "busy": False,
+                        "error": "",
+                    }
+                )
+            except Exception as exc:
+                self._push_gcode_state(
+                    {
+                        "type": "gcode_state",
+                        "file": self._get_captured_file_summary(),
+                        "project": self._get_project_3mf_summary(),
+                        "can_slice": self._can_trigger_orca_slice(),
+                        "diag": dict(_GCODE_DIAG),
+                        "busy": False,
+                        "error": f"Projekt-.3mf ungültig: {exc}",
+                    }
+                )
+            return
+
+        if msg_type == "clear_manual_project_3mf":
+            with _CAPTURED_GCODE_LOCK:
+                _ACTIVE_PROJECT_STATE["manual_bytes"] = None
+                _ACTIVE_PROJECT_STATE["manual_filename"] = ""
+            self._cached_project_summary = self._get_project_3mf_summary()
+            self._push_gcode_state(
+                {
+                    "type": "gcode_state",
+                    "file": self._get_captured_file_summary(),
+                    "project": self._cached_project_summary,
+                    "can_slice": self._can_trigger_orca_slice(),
+                    "diag": dict(_GCODE_DIAG),
+                    "busy": False,
+                    "error": "",
+                }
+            )
+            return
+
+        if msg_type in ("upload_gcode", "upload_bundle"):
             order_id = data.get("order_id")
             position_id = str(data.get("position_id") or "").strip()
+            folder_id = str(data.get("folder_id") or "").strip()
+            new_folder_name = str(data.get("new_folder_name") or "").strip()
+            replace_file_id = str(data.get("replace_file_id") or "").strip()
             custom_filename = str(data.get("filename") or "").strip()
-            notes = str(data.get("notes") or "").strip()
+            note = str(data.get("note") or data.get("notes") or "").strip()
+            include_project = bool(data.get("include_project", True))
             if not order_id:
                 return
             with self._gcode_lock:
                 if self._gcode_busy:
                     return
                 self._gcode_busy = True
+
+            # Auf dem UI-Thread prüfen & beide Dateien sicher temporär erzeugen (ohne Projektpfad zu ändern!)
+            try:
+                self._cached_project_summary = self._get_project_3mf_summary()
+                staged = self._prepare_bundle_temp_files_on_ui_thread(
+                    custom_sliced_filename=custom_filename,
+                    include_project_3mf=include_project,
+                )
+            except Exception as exc:
+                with self._gcode_lock:
+                    self._gcode_busy = False
+                self._push_gcode_state(
+                    {
+                        "type": "gcode_state",
+                        "file": self._get_captured_file_summary(),
+                        "project": self._cached_project_summary,
+                        "can_slice": self._can_trigger_orca_slice(),
+                        "diag": dict(_GCODE_DIAG),
+                        "busy": False,
+                        "done": False,
+                        "error": str(exc),
+                    }
+                )
+                return
+
             threading.Thread(
-                target=self._worker_upload_gcode,
-                args=(cfg, int(order_id), position_id, notes, custom_filename),
+                target=self._worker_upload_bundle,
+                args=(
+                    cfg,
+                    int(order_id),
+                    staged,
+                    position_id,
+                    folder_id,
+                    new_folder_name,
+                    replace_file_id,
+                    note,
+                ),
                 daemon=True,
             ).start()
 
