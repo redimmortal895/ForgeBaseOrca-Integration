@@ -4,23 +4,27 @@
 #
 # [tool.orcaslicer.plugin]
 # name = "ForgeBase Integration"
-# description = "FDM-Überwachungsmonitor, Aufträge-Tab mit Popup, G-Code-Auftragszuordnung beim Slicen sowie getrenntes Login-/Einstellungsfenster für ForgeBase."
+# description = "FDM-Überwachungsmonitor, Aufträge-Tab mit Popup, kombinierter Export (G-Code + Projekt-.3mf inkl. Profil-Steckbrief & Modell-Ordner) sowie getrenntes Login-/Einstellungsfenster für ForgeBase."
 # author = "redimmortal895"
-# version = "0.7.3"
+# version = "0.8.0"
 # ///
 
 import base64
 from concurrent.futures import ThreadPoolExecutor
 from datetime import datetime
+import io
 import json
 import os
 import re
+import shutil
 import tempfile
 import threading
 import urllib.error
 import urllib.parse
 import urllib.request
 import uuid
+import xml.etree.ElementTree as ET
+import zipfile
 import orca
 
 
@@ -180,6 +184,95 @@ def http_multipart_upload(
         raise ForgeBaseApiError(f"Upload-Fehler: {exc}") from exc
 
 
+MAX_BUNDLE_FILE_BYTES = 250 * 1024 * 1024  # 250 MB pro Datei
+
+
+def http_multipart_bundle_upload(
+    url: str,
+    token: str,
+    files: list[tuple[str, str, bytes]],
+    fields: dict | None = None,
+    timeout: float = 180.0,
+):
+    """Upload one or more files (e.g. sliced_file + project_file) via multipart/form-data."""
+    boundary = f"----ForgeBaseOrcaBundle{uuid.uuid4().hex}"
+    parts: list[bytes] = []
+
+    for key, val in (fields or {}).items():
+        if val is None or val == "":
+            continue
+        parts.append(
+            f"--{boundary}\r\n"
+            f'Content-Disposition: form-data; name="{key}"\r\n\r\n'
+            f"{val}\r\n".encode("utf-8")
+        )
+
+    for field_name, filename, raw_bytes in files:
+        if not raw_bytes:
+            continue
+        if len(raw_bytes) > MAX_BUNDLE_FILE_BYTES:
+            raise ForgeBaseApiError(
+                f"„{filename}“: Datei zu groß – maximal 250 MB erlaubt.",
+                status_code=413,
+            )
+        safe_name = str(filename or "upload.bin").replace('"', "_")
+        parts.append(
+            f"--{boundary}\r\n"
+            f'Content-Disposition: form-data; name="{field_name}"; filename="{safe_name}"\r\n'
+            f"Content-Type: application/octet-stream\r\n\r\n".encode("utf-8")
+        )
+        parts.append(raw_bytes)
+        parts.append(b"\r\n")
+
+    parts.append(f"--{boundary}--\r\n".encode("utf-8"))
+    body = b"".join(parts)
+
+    headers = {
+        "Accept": "application/json",
+        "Content-Type": f"multipart/form-data; boundary={boundary}",
+        "Content-Length": str(len(body)),
+    }
+    if token:
+        headers["Authorization"] = f"Bearer {token}"
+
+    req = urllib.request.Request(url, data=body, headers=headers, method="POST")
+    try:
+        with urllib.request.urlopen(req, timeout=timeout) as resp:
+            raw = resp.read().decode("utf-8", "replace")
+            return json.loads(raw) if raw else {}
+    except urllib.error.HTTPError as exc:
+        if exc.code == 413:
+            raise ForgeBaseApiError(
+                "Datei zu groß – maximal 250 MB erlaubt.",
+                status_code=413,
+            ) from exc
+        detail = ""
+        try:
+            err_body = json.loads(exc.read().decode("utf-8", "replace"))
+            if isinstance(err_body, dict):
+                raw_det = err_body.get("detail") or err_body.get("message") or ""
+                if isinstance(raw_det, list):
+                    detail = "; ".join(
+                        str(item.get("msg") or item) if isinstance(item, dict) else str(item)
+                        for item in raw_det
+                    )
+                else:
+                    detail = str(raw_det)
+        except Exception:
+            detail = ""
+        msg = detail or f"HTTP {exc.code}"
+        if exc.code == 401:
+            msg = detail or "Sitzung abgelaufen oder Zugangsdaten ungültig."
+        raise ForgeBaseApiError(msg, status_code=exc.code) from exc
+    except urllib.error.URLError as exc:
+        reason = getattr(exc, "reason", exc)
+        raise ForgeBaseApiError(f"Server nicht erreichbar ({reason}).") from exc
+    except TimeoutError as exc:
+        raise ForgeBaseApiError("Zeitüberschreitung beim Hochladen an ForgeBase.") from exc
+    except Exception as exc:
+        raise ForgeBaseApiError(f"Upload-Fehler: {exc}") from exc
+
+
 def parse_gcode_quick_meta(raw_bytes: bytes) -> dict:
     """Extract print time, filament weight, printer model and layer height from G-code bytes."""
     meta = {"print_time": "", "weight_g": "", "printer_model": "", "layer_height": ""}
@@ -227,13 +320,567 @@ def parse_gcode_quick_meta(raw_bytes: bytes) -> dict:
 
 _CAPTURED_GCODE_LOCK = threading.Lock()
 _CAPTURED_GCODE: dict | None = None
+_ACTIVE_PROJECT_STATE: dict = {
+    "path": "",
+    "manual_bytes": None,
+    "manual_filename": "",
+    "last_event": "",
+}
 _GCODE_DIAG = {
     "slicing_cap_registered": False,
     "last_step_seen": "",
     "last_lifecycle_event": "",
     "last_ctx_info": "",
     "last_capture_error": "",
+    "last_project_export_info": "",
 }
+
+_ORCA_PROJECT_PROFILE_KEYS = (
+    "printer_settings_id",
+    "printer_model",
+    "print_settings_id",
+    "nozzle_diameter",
+    "layer_height",
+    "initial_layer_print_height",
+    "filament_settings_id",
+    "different_settings_to_system",
+    "wall_loops",
+    "top_shell_layers",
+    "bottom_shell_layers",
+    "top_shell_thickness",
+    "bottom_shell_thickness",
+    "wall_generator",
+    "detect_thin_wall",
+    "only_one_wall_top",
+    "only_one_wall_first_layer",
+    "sparse_infill_density",
+    "sparse_infill_pattern",
+    "top_surface_pattern",
+    "bottom_surface_pattern",
+    "infill_wall_overlap",
+    "infill_combination",
+    "enable_support",
+    "support_type",
+    "support_style",
+    "support_on_build_plate_only",
+    "support_threshold_angle",
+    "support_top_z_distance",
+    "support_bottom_z_distance",
+    "support_interface_top_layers",
+    "support_interface_bottom_layers",
+    "tree_support_branch_angle",
+    "tree_support_wall_count",
+    "brim_type",
+    "brim_width",
+    "brim_object_gap",
+    "skirt_loops",
+    "raft_layers",
+    "seam_position",
+    "fuzzy_skin",
+    "fuzzy_skin_thickness",
+    "fuzzy_skin_point_distance",
+    "ironing_type",
+    "ironing_flow",
+    "ironing_speed",
+    "ironing_spacing",
+    "outer_wall_speed",
+    "inner_wall_speed",
+    "sparse_infill_speed",
+    "top_surface_speed",
+    "initial_layer_speed",
+    "travel_speed",
+    "bridge_speed",
+    "support_speed",
+    "default_acceleration",
+    "outer_wall_acceleration",
+    "nozzle_temperature",
+    "nozzle_temperature_initial_layer",
+    "hot_plate_temp",
+    "hot_plate_temp_initial_layer",
+    "textured_plate_temp",
+    "textured_plate_temp_initial_layer",
+    "cool_plate_temp",
+    "cool_plate_temp_initial_layer",
+    "bed_temperature",
+    "chamber_temperature",
+)
+
+
+def _inspect_3mf_zip_bytes(data: bytes) -> tuple[bool, bool]:
+    """Check whether raw bytes are a valid 3MF ZIP containing (has_geometry, has_project_settings)."""
+    if not data or len(data) < 22:
+        return False, False
+    try:
+        with zipfile.ZipFile(io.BytesIO(data), "r") as zf:
+            names = {n.lstrip("/").replace("\\", "/").lower() for n in zf.namelist()}
+    except Exception:
+        return False, False
+    has_geom = any(
+        n == "3d/3dmodel.model" or (n.startswith("3d/objects/") and n.endswith(".model"))
+        for n in names
+    )
+    has_settings = "metadata/project_settings.config" in names
+    return has_geom, has_settings
+
+
+def _get_orca_plater_project_path() -> str:
+    """Return the active project .3mf path from orca.host.plater() if exposed (UI-thread safe)."""
+    try:
+        host = getattr(orca, "host", None)
+        if host is None:
+            return ""
+        plater_fn = getattr(host, "plater", None)
+        plater = plater_fn() if callable(plater_fn) else plater_fn
+        if plater is not None:
+            for attr in ("get_project_filename", "project_filename", "project_path", "get_project_path"):
+                v = getattr(plater, attr, None)
+                if callable(v):
+                    try:
+                        v = v()
+                    except Exception:
+                        v = None
+                if v and str(v).strip():
+                    s = str(v).strip()
+                    if s.lower().endswith(".3mf") and os.path.isfile(s):
+                        return s
+    except Exception:
+        pass
+    with _CAPTURED_GCODE_LOCK:
+        tracked = str(_ACTIVE_PROJECT_STATE.get("path") or "").strip()
+    if tracked and tracked.lower().endswith(".3mf") and os.path.isfile(tracked):
+        return tracked
+    return ""
+
+
+def _is_orca_project_dirty() -> bool | None:
+    """Query plater.is_project_dirty() on UI thread (returns None if unavailable)."""
+    try:
+        host = getattr(orca, "host", None)
+        if host is None:
+            return None
+        plater_fn = getattr(host, "plater", None)
+        plater = plater_fn() if callable(plater_fn) else plater_fn
+        if plater is None:
+            return None
+        dirty_fn = getattr(plater, "is_project_dirty", None)
+        if callable(dirty_fn):
+            return bool(dirty_fn())
+    except Exception:
+        pass
+    return None
+
+
+def _has_orca_model_objects() -> bool:
+    """Check whether OrcaSlicer currently has at least one 3D object loaded on the build plate."""
+    try:
+        host = getattr(orca, "host", None)
+        if host is None:
+            return False
+        model_fn = getattr(host, "model", None)
+        mdl = model_fn() if callable(model_fn) else model_fn
+        if mdl is None:
+            return False
+        objs = getattr(mdl, "objects", None)
+        if callable(objs):
+            objs = objs()
+        return bool(objs and len(objs) > 0)
+    except Exception:
+        return False
+
+
+def _extract_live_project_settings_dict() -> dict:
+    """Read current printer, process and filament settings from orca.host.preset_bundle() (UI thread)."""
+    cfg: dict = {}
+    try:
+        host = getattr(orca, "host", None)
+        if host is None:
+            return cfg
+        bundle_fn = getattr(host, "preset_bundle", None)
+        bundle = bundle_fn() if callable(bundle_fn) else bundle_fn
+        if bundle is None:
+            return cfg
+
+        def _call_opt(obj, *names):
+            for nm in names:
+                attr = getattr(obj, nm, None)
+                if attr is None:
+                    continue
+                if callable(attr):
+                    try:
+                        return attr()
+                    except Exception:
+                        continue
+                return attr
+            return None
+
+        def _preset_name(preset_obj) -> str:
+            if preset_obj is None:
+                return ""
+            val = _call_opt(preset_obj, "name", "get_name")
+            return str(val or "").strip()
+
+        def _read_key(obj, key: str):
+            for fn_name in ("full_config_value", "config_value", "get_value", "option_value"):
+                fn = getattr(obj, fn_name, None)
+                if callable(fn):
+                    try:
+                        v = fn(key)
+                        if v is not None and v != "":
+                            return v
+                    except Exception:
+                        continue
+            return None
+
+        printer_preset = _call_opt(bundle, "current_printer_preset", "printer_preset")
+        process_preset = _call_opt(bundle, "current_process_preset", "current_print_preset", "print_preset")
+        filament_presets = _call_opt(bundle, "current_filament_presets", "filament_presets")
+
+        p_name = _preset_name(printer_preset)
+        if p_name:
+            cfg["printer_settings_id"] = p_name
+        pr_name = _preset_name(process_preset)
+        if pr_name:
+            cfg["print_settings_id"] = pr_name
+        if filament_presets:
+            fil_names = [_preset_name(fp) for fp in filament_presets if _preset_name(fp)]
+            if fil_names:
+                cfg["filament_settings_id"] = fil_names
+
+        # Schlüssel über Bundle / Prozess / Drucker / Filament auslesen
+        sources = [bundle]
+        if process_preset is not None:
+            sources.append(process_preset)
+        if printer_preset is not None:
+            sources.append(printer_preset)
+        if filament_presets:
+            try:
+                sources.extend(list(filament_presets)[:1])
+            except Exception:
+                pass
+
+        for key in _ORCA_PROJECT_PROFILE_KEYS:
+            if key in cfg and cfg[key] not in (None, "", []):
+                continue
+            for src in sources:
+                val = _read_key(src, key)
+                if val is not None and val != "":
+                    if isinstance(val, (str, int, float, bool, list)):
+                        cfg[key] = val
+                    else:
+                        cfg[key] = str(val)
+                    break
+
+        # Geänderte Schlüssel im Prozess-Preset erkennen, falls different_settings_to_system fehlt
+        if not cfg.get("different_settings_to_system") and process_preset is not None:
+            diff_fn = getattr(process_preset, "dirty_options", None) or getattr(process_preset, "modified_keys", None)
+            if callable(diff_fn):
+                try:
+                    dirty_keys = [str(k).strip() for k in (diff_fn() or []) if str(k).strip()]
+                    if dirty_keys:
+                        cfg["different_settings_to_system"] = [";".join(dirty_keys), "", ""]
+                except Exception:
+                    pass
+    except Exception:
+        pass
+    return cfg
+
+
+def _try_export_native_project_3mf_copy(target_path: str) -> tuple[bool, str]:
+    """
+    Attempt to export a copy of the active OrcaSlicer project (.3mf) to `target_path`
+    via native host APIs without modifying the user's open project path.
+    """
+    try:
+        host = getattr(orca, "host", None)
+        if host is None:
+            return False, "orca.host nicht verfügbar"
+        plater_fn = getattr(host, "plater", None)
+        plater = plater_fn() if callable(plater_fn) else plater_fn
+        if plater is None:
+            return False, "Plater nicht verfügbar"
+
+        # Offenen Projektpfad merken, um sicherzustellen, dass er niemals überschrieben wird
+        orig_proj_path = ""
+        get_proj = getattr(plater, "get_project_filename", None)
+        if callable(get_proj):
+            try:
+                orig_proj_path = str(get_proj() or "")
+            except Exception:
+                orig_proj_path = ""
+
+        # Nur explizite Export-/Copy-Methoden aufrufen (niemals ein pfadloses save_project())
+        candidate_methods = (
+            "export_project_3mf",
+            "save_project_copy",
+            "export_3mf_copy",
+            "export_3mf",
+        )
+        for m_name in candidate_methods:
+            fn = getattr(plater, m_name, None)
+            if not callable(fn):
+                continue
+            try:
+                fn(target_path)
+            except TypeError:
+                try:
+                    fn(target_path, True)
+                except Exception:
+                    continue
+            except Exception:
+                continue
+
+            # Sicherheitscheck: Offenen Projektpfad ggf. unverändert halten
+            if orig_proj_path and callable(get_proj):
+                try:
+                    now_path = str(get_proj() or "")
+                    if now_path != orig_proj_path:
+                        set_proj = getattr(plater, "set_project_filename", None)
+                        if callable(set_proj):
+                            set_proj(orig_proj_path)
+                except Exception:
+                    pass
+
+            if os.path.isfile(target_path) and os.path.getsize(target_path) > 128:
+                with open(target_path, "rb") as fh:
+                    raw = fh.read()
+                has_geom, has_cfg = _inspect_3mf_zip_bytes(raw)
+                if has_geom and has_cfg:
+                    return True, f"native:{m_name}"
+                try:
+                    os.remove(target_path)
+                except Exception:
+                    pass
+        return False, "Keine native Projekt-Kopie-Export-Methode in dieser Orca-Version"
+    except Exception as exc:
+        return False, f"Native-Export fehlgeschlagen: {exc}"
+
+
+def _patch_project_3mf_copy_settings(src_path: str, dst_path: str, live_cfg: dict | None = None) -> bool:
+    """
+    Copy an existing Orca project .3mf into `dst_path` (never touching `src_path`).
+    If `live_cfg` is provided and the project has unsaved preset edits, merge updated
+    keys into Metadata/project_settings.config inside the temp copy only.
+    """
+    if not src_path or not os.path.isfile(src_path):
+        return False
+    try:
+        if not live_cfg:
+            shutil.copy2(src_path, dst_path)
+            return os.path.isfile(dst_path)
+
+        with zipfile.ZipFile(src_path, "r") as zin:
+            names = zin.namelist()
+            cfg_member = next(
+                (n for n in names if n.lstrip("/").replace("\\", "/").lower() == "metadata/project_settings.config"),
+                None,
+            )
+            merged_cfg = None
+            if cfg_member:
+                try:
+                    existing_cfg = json.loads(zin.read(cfg_member).decode("utf-8", errors="ignore"))
+                    if isinstance(existing_cfg, dict):
+                        merged_cfg = dict(existing_cfg)
+                        for k, v in live_cfg.items():
+                            if v not in (None, "", []):
+                                merged_cfg[k] = v
+                except Exception:
+                    merged_cfg = None
+            elif live_cfg:
+                merged_cfg = dict(live_cfg)
+
+            with zipfile.ZipFile(dst_path, "w", zipfile.ZIP_DEFLATED) as zout:
+                for info in zin.infolist():
+                    if cfg_member and info.filename == cfg_member and merged_cfg is not None:
+                        zout.writestr(info.filename, json.dumps(merged_cfg, ensure_ascii=False, indent=2))
+                    else:
+                        zout.writestr(info, zin.read(info.filename))
+                if not cfg_member and merged_cfg is not None:
+                    zout.writestr(
+                        "Metadata/project_settings.config",
+                        json.dumps(merged_cfg, ensure_ascii=False, indent=2),
+                    )
+        return os.path.isfile(dst_path)
+    except Exception:
+        try:
+            shutil.copy2(src_path, dst_path)
+            return os.path.isfile(dst_path)
+        except Exception:
+            return False
+
+
+def _derive_project_3mf_from_sliced_3mf(sliced_bytes: bytes, dst_path: str) -> bool:
+    """If the sliced file itself is a .gcode.3mf with geometry + project_settings, derive a clean project .3mf copy."""
+    has_geom, has_cfg = _inspect_3mf_zip_bytes(sliced_bytes)
+    if not (has_geom and has_cfg):
+        return False
+    try:
+        with zipfile.ZipFile(io.BytesIO(sliced_bytes), "r") as zin:
+            with zipfile.ZipFile(dst_path, "w", zipfile.ZIP_DEFLATED) as zout:
+                for info in zin.infolist():
+                    low = info.filename.lstrip("/").replace("\\", "/").lower()
+                    if low.startswith("metadata/plate_") and (low.endswith(".gcode") or low.endswith(".gcode.md5")):
+                        continue
+                    if low == "metadata/slice_info.config":
+                        continue
+                    zout.writestr(info, zin.read(info.filename))
+        return os.path.isfile(dst_path)
+    except Exception:
+        return False
+
+
+def _build_project_3mf_from_orca_host(dst_path: str) -> tuple[bool, str]:
+    """
+    Build a valid Orca-compatible project .3mf in `dst_path` from read-only `orca.host.model()`
+    and `orca.host.preset_bundle()` when no saved .3mf project exists yet (e.g. raw STL loaded).
+    """
+    try:
+        host = getattr(orca, "host", None)
+        if host is None:
+            return False, "orca.host nicht verfügbar"
+        model_fn = getattr(host, "model", None)
+        mdl = model_fn() if callable(model_fn) else model_fn
+        if mdl is None:
+            return False, "Kein aktives 3D-Modell in Orca"
+
+        objs = getattr(mdl, "objects", None)
+        if callable(objs):
+            objs = objs()
+        if not objs:
+            return False, "Keine Objekte auf der Druckplatte"
+
+        ns = "http://schemas.microsoft.com/3dmanufacturing/core/2015/02"
+        ET.register_namespace("", ns)
+        model_el = ET.Element(f"{{{ns}}}model", {"unit": "millimeter", "xml:lang": "en-US"})
+        resources_el = ET.SubElement(model_el, f"{{{ns}}}resources")
+        build_el = ET.SubElement(model_el, f"{{{ns}}}build")
+        settings_root = ET.Element("config")
+
+        next_obj_id = 1
+        exported_meshes = 0
+
+        for obj_idx, obj in enumerate(objs, start=1):
+            obj_name = str(getattr(obj, "name", None) or f"Objekt_{obj_idx}").strip()
+            vols = getattr(obj, "volumes", None)
+            if callable(vols):
+                vols = vols()
+            if not vols:
+                continue
+
+            obj_xml = ET.SubElement(settings_root, "object", {"id": str(next_obj_id)})
+            ET.SubElement(obj_xml, "metadata", {"key": "name", "value": obj_name})
+
+            part_ids: list[int] = []
+            for v_idx, vol in enumerate(vols, start=1):
+                mesh_attr = getattr(vol, "mesh", None)
+                mesh = mesh_attr() if callable(mesh_attr) else mesh_attr
+                if mesh is None:
+                    continue
+                verts_attr = getattr(mesh, "vertices", None)
+                verts = verts_attr() if callable(verts_attr) else verts_attr
+                faces_attr = getattr(mesh, "faces", None) or getattr(mesh, "triangles", None) or getattr(mesh, "indices", None)
+                faces = faces_attr() if callable(faces_attr) else faces_attr
+                if verts is None or faces is None:
+                    continue
+                try:
+                    vert_list = list(verts)
+                    face_list = list(faces)
+                except Exception:
+                    continue
+                if not vert_list or not face_list:
+                    continue
+
+                part_id = next_obj_id
+                next_obj_id += 1
+                obj_el = ET.SubElement(resources_el, f"{{{ns}}}object", {"id": str(part_id), "type": "model"})
+                mesh_el = ET.SubElement(obj_el, f"{{{ns}}}mesh")
+                verts_el = ET.SubElement(mesh_el, f"{{{ns}}}vertices")
+                for v in vert_list:
+                    ET.SubElement(
+                        verts_el,
+                        f"{{{ns}}}vertex",
+                        {"x": f"{float(v[0]):.5f}", "y": f"{float(v[1]):.5f}", "z": f"{float(v[2]):.5f}"},
+                    )
+                tris_el = ET.SubElement(mesh_el, f"{{{ns}}}triangles")
+                for f in face_list:
+                    ET.SubElement(
+                        tris_el,
+                        f"{{{ns}}}triangle",
+                        {"v1": str(int(f[0])), "v2": str(int(f[1])), "v3": str(int(f[2]))},
+                    )
+                part_ids.append(part_id)
+                exported_meshes += 1
+
+                part_xml = ET.SubElement(obj_xml, "part", {"id": str(part_id), "subtype": "normal_part"})
+                vol_name = str(getattr(vol, "name", None) or f"{obj_name}_{v_idx}").strip()
+                ET.SubElement(part_xml, "metadata", {"key": "name", "value": vol_name})
+                ext_val = getattr(vol, "extruder", None)
+                if callable(ext_val):
+                    try:
+                        ext_val = ext_val()
+                    except Exception:
+                        ext_val = None
+                if ext_val is not None:
+                    ET.SubElement(part_xml, "metadata", {"key": "extruder", "value": str(ext_val)})
+
+            if not part_ids:
+                continue
+
+            insts = getattr(obj, "instances", None)
+            if callable(insts):
+                insts = insts()
+            inst_list = list(insts) if insts else [None]
+            for inst in inst_list:
+                transform_str = ""
+                if inst is not None:
+                    off = getattr(inst, "offset", None)
+                    if callable(off):
+                        try:
+                            off = off()
+                        except Exception:
+                            off = None
+                    if off is not None and len(off) >= 3:
+                        transform_str = f"1 0 0 0 1 0 0 0 1 {float(off[0]):.5f} {float(off[1]):.5f} {float(off[2]):.5f}"
+                for pid in part_ids:
+                    attrs = {"objectid": str(pid)}
+                    if transform_str:
+                        attrs["transform"] = transform_str
+                    ET.SubElement(build_el, f"{{{ns}}}item", attrs)
+
+        if exported_meshes == 0:
+            return False, "Keine exportierbaren Mesh-Daten über orca.host.model() erhalten"
+
+        live_cfg = _extract_live_project_settings_dict()
+        content_types_xml = (
+            '<?xml version="1.0" encoding="UTF-8"?>\n'
+            '<Types xmlns="http://schemas.openxmlformats.org/package/2006/content-types">\n'
+            ' <Default Extension="rels" ContentType="application/vnd.openxmlformats-package.relationships+xml"/>\n'
+            ' <Default Extension="model" ContentType="application/vnd.ms-package.3dmanufacturing-3dmodel+xml"/>\n'
+            ' <Default Extension="config" ContentType="text/plain"/>\n'
+            '</Types>\n'
+        )
+        rels_xml = (
+            '<?xml version="1.0" encoding="UTF-8"?>\n'
+            '<Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships">\n'
+            ' <Relationship Target="/3D/3dmodel.model" Id="rel-1" '
+            'Type="http://schemas.microsoft.com/3dmanufacturing/2013/01/3dmodel"/>\n'
+            '</Relationships>\n'
+        )
+        model_bytes = ET.tostring(model_el, encoding="utf-8", xml_declaration=True)
+        model_settings_bytes = ET.tostring(settings_root, encoding="utf-8", xml_declaration=True)
+
+        with zipfile.ZipFile(dst_path, "w", zipfile.ZIP_DEFLATED) as zf:
+            zf.writestr("[Content_Types].xml", content_types_xml)
+            zf.writestr("_rels/.rels", rels_xml)
+            zf.writestr("3D/3dmodel.model", model_bytes)
+            zf.writestr("Metadata/model_settings.config", model_settings_bytes)
+            if live_cfg:
+                zf.writestr(
+                    "Metadata/project_settings.config",
+                    json.dumps(live_cfg, ensure_ascii=False, indent=2),
+                )
+        return os.path.isfile(dst_path), "host_mesh+presets"
+    except Exception as exc:
+        return False, f"3MF-Erzeugung aus orca.host fehlgeschlagen: {exc}"
 
 
 def _extract_orca_input_base_name() -> str:
