@@ -4,9 +4,9 @@
 #
 # [tool.orcaslicer.plugin]
 # name = "ForgeBase Integration"
-# description = "FDM-Überwachungsmonitor, Aufträge-Tab mit Popup, kombinierter Export (G-Code + Projekt-.3mf inkl. Profil-Steckbrief & Modell-Ordner) sowie getrenntes Login-/Einstellungsfenster für ForgeBase."
+# description = "Integrierter ForgeBase Aufträge-Tab mit Projekt-Header & Direktversand, Multi-Plate-Erfassung (Batch & Einzelslicen) inkl. 1:N project_file_id-Verknüpfung, FDM-Überwachungsmonitor sowie kombinierter Export (G-Code + Projekt-.3mf)."
 # author = "redimmortal895"
-# version = "0.8.0"
+# version = "0.11.1"
 # ///
 
 import base64
@@ -19,6 +19,7 @@ import re
 import shutil
 import tempfile
 import threading
+import time
 import urllib.error
 import urllib.parse
 import urllib.request
@@ -34,6 +35,7 @@ DEFAULT_CONFIG = {
     "access_token": "",
     "monitor_only": True,
     "auto_refresh_sec": 10,
+    "handoff_mode": "notify_only",
 }
 
 _FDM_CATEGORY_TOKENS = {"3d drucker", "3d druck", "3d printer", "fdm drucker", "fdm"}
@@ -273,53 +275,186 @@ def http_multipart_bundle_upload(
         raise ForgeBaseApiError(f"Upload-Fehler: {exc}") from exc
 
 
+def parse_duration_text_to_seconds(raw_text: str) -> int:
+    """Parse OrcaSlicer duration strings like '1d 2h 30m 15s' or '5h 29m 17s' into total seconds."""
+    s = str(raw_text or "").strip().lower()
+    if not s:
+        return 0
+    total = 0
+    found = False
+    for num_s, unit in re.findall(r"(\d+(?:[.,]\d+)?)\s*([dhms])", s):
+        found = True
+        val = float(num_s.replace(",", "."))
+        if unit == "d":
+            total += int(round(val * 86400))
+        elif unit == "h":
+            total += int(round(val * 3600))
+        elif unit == "m":
+            total += int(round(val * 60))
+        elif unit == "s":
+            total += int(round(val))
+    if found:
+        return total
+    m_hms = re.search(r"(\d+):(\d{1,2})(?::(\d{1,2}))?", s)
+    if m_hms:
+        h = int(m_hms.group(1))
+        m = int(m_hms.group(2))
+        sec = int(m_hms.group(3) or 0)
+        return h * 3600 + m * 60 + sec
+    return 0
+
+
+def format_seconds_to_print_time(total_sec: int, include_seconds: bool = False) -> str:
+    """Format seconds into clean Orca-style print time labels like '8h 15m' or '5h 29m 17s'."""
+    try:
+        secs = int(total_sec)
+    except (TypeError, ValueError):
+        return ""
+    if secs <= 0:
+        return ""
+    days, rem = divmod(secs, 86400)
+    hours, rem = divmod(rem, 3600)
+    mins, rem_s = divmod(rem, 60)
+    parts = []
+    if days > 0:
+        parts.append(f"{days}d")
+    if hours > 0 or days > 0:
+        parts.append(f"{hours}h")
+    if mins > 0 or hours > 0 or days > 0:
+        parts.append(f"{mins}m")
+    if include_seconds and rem_s > 0 and days == 0:
+        parts.append(f"{rem_s}s")
+    elif not parts:
+        parts.append(f"{rem_s}s")
+    return " ".join(parts)
+
+
+def _extract_gcode_meta_text(raw_bytes: bytes, window_bytes: int = 524288) -> str:
+    """Read generous head + tail slices (up to 512 KB each) so thumbnails/config blocks never hide metadata."""
+    if not raw_bytes:
+        return ""
+    if len(raw_bytes) <= window_bytes * 2:
+        return raw_bytes.decode("utf-8", errors="ignore")
+    return (raw_bytes[:window_bytes] + b"\n" + raw_bytes[-window_bytes:]).decode("utf-8", errors="ignore")
+
+
 def parse_gcode_quick_meta(raw_bytes: bytes) -> dict:
-    """Extract print time, filament weight, printer model and layer height from G-code bytes."""
-    meta = {"print_time": "", "weight_g": "", "printer_model": "", "layer_height": ""}
+    """Extract accurate print time, total filament weight (incl. tower/flush), printer model, layer height & plate info."""
+    meta = {
+        "print_time": "",
+        "print_time_sec": 0,
+        "weight_g": "",
+        "weight_g_float": 0.0,
+        "per_filament_g": [],
+        "printer_model": "",
+        "layer_height": "",
+        "plate_index": None,
+        "plate_name": "",
+    }
     if not raw_bytes:
         return meta
-    head = raw_bytes[:65536]
-    tail = raw_bytes[-65536:] if len(raw_bytes) > 65536 else b""
-    text = (head + b"\n" + tail).decode("utf-8", errors="ignore")
 
-    m_time = re.search(
-        r";\s*estimated printing time(?:\s*\([^)]*\))?\s*=\s*([^\r\n]+)",
+    text = _extract_gcode_meta_text(raw_bytes, window_bytes=524288)
+
+    # 1. Print time: prefer Orca header 'total estimated time:' (includes heatup/leveling/toolchanges),
+    # then normal-mode footer estimate, then generic fallback.
+    time_candidates = (
+        r";\s*total estimated time\s*[:=]\s*([^\r\n;]+)",
+        r";\s*estimated printing time\s*\(\s*normal mode\s*\)\s*[:=]\s*([^\r\n]+)",
+        r";\s*estimated printing time(?:\s*\([^)]*\))?\s*[:=]\s*([^\r\n]+)",
+        r";\s*model printing time\s*[:=]\s*([^\r\n;]+)",
+    )
+    for pat in time_candidates:
+        m_time = re.search(pat, text, re.IGNORECASE)
+        if m_time:
+            raw_t = m_time.group(1).strip()[:60]
+            sec = parse_duration_text_to_seconds(raw_t)
+            if sec > 0 or raw_t:
+                meta["print_time"] = raw_t
+                meta["print_time_sec"] = sec
+                break
+
+    # 2. Filament weight: check header 'total filament weight [g]', footer 'total filament used [g]'
+    # and per-extruder 'filament used [g]'. Orca header 'total filament weight [g]' includes model+support+tower+flush.
+    header_w = 0.0
+    m_hw = re.search(r";\s*total filament weight\s*\[g\]\s*[:=]\s*([^\r\n]+)", text, re.IGNORECASE)
+    if m_hw:
+        vals = re.findall(r"[0-9]+(?:[.,][0-9]+)?", m_hw.group(1))
+        if vals:
+            try:
+                header_w = sum(float(v.replace(",", ".")) for v in vals)
+            except ValueError:
+                header_w = 0.0
+
+    footer_w = 0.0
+    m_fw = re.search(
+        r";\s*total filament used\s*\[g\]\s*[:=]\s*([0-9]+(?:[.,][0-9]+)?)",
         text,
         re.IGNORECASE,
     )
-    if m_time:
-        meta["print_time"] = m_time.group(1).strip()[:60]
+    if m_fw:
+        try:
+            footer_w = float(m_fw.group(1).replace(",", "."))
+        except ValueError:
+            footer_w = 0.0
 
-    m_w = re.search(
-        r";\s*total filament used\s*\[g\]\s*=\s*([0-9]+(?:[.,][0-9]+)?)",
-        text,
-        re.IGNORECASE,
-    )
-    if m_w:
-        meta["weight_g"] = m_w.group(1).replace(",", ".")
-    else:
-        m_wl = re.search(r";\s*filament used\s*\[g\]\s*=\s*([^\r\n]+)", text, re.IGNORECASE)
-        if m_wl:
-            vals = re.findall(r"[0-9]+(?:[.,][0-9]+)?", m_wl.group(1))
-            if vals:
-                try:
-                    meta["weight_g"] = f"{sum(float(v.replace(',', '.')) for v in vals):.1f}"
-                except ValueError:
-                    pass
+    list_w = 0.0
+    per_fil: list[float] = []
+    m_wl = re.search(r";\s*filament used\s*\[g\]\s*[:=]\s*([^\r\n]+)", text, re.IGNORECASE)
+    if m_wl:
+        vals = re.findall(r"[0-9]+(?:[.,][0-9]+)?", m_wl.group(1))
+        if vals:
+            try:
+                per_fil = [round(float(v.replace(",", ".")), 2) for v in vals]
+                list_w = sum(per_fil)
+            except ValueError:
+                per_fil = []
+                list_w = 0.0
 
-    m_p = re.search(r";\s*printer_model\s*=\s*([^\r\n]+)", text, re.IGNORECASE)
+    best_w = header_w if header_w > 0 else max(footer_w, list_w)
+    if best_w > 0:
+        meta["weight_g_float"] = round(best_w, 2)
+        meta["weight_g"] = f"{best_w:.2f}"
+    if per_fil:
+        meta["per_filament_g"] = per_fil
+
+    # 3. Printer model & layer height
+    m_p = re.search(r";\s*printer_model\s*[:=]\s*([^\r\n]+)", text, re.IGNORECASE)
     if m_p:
         meta["printer_model"] = m_p.group(1).strip()[:100]
 
-    m_l = re.search(r";\s*layer_height\s*=\s*([0-9]+(?:[.,][0-9]+)?)", text, re.IGNORECASE)
+    m_l = re.search(r";\s*layer_height\s*[:=]\s*([0-9]+(?:[.,][0-9]+)?)", text, re.IGNORECASE)
     if m_l:
         meta["layer_height"] = m_l.group(1).replace(",", ".")
+
+    # 4. Optional plate metadata inside G-code
+    m_pname = re.search(r";\s*plate_name\s*[:=]\s*([^\r\n]+)", text, re.IGNORECASE)
+    if m_pname:
+        pn = m_pname.group(1).strip().strip('"').strip()
+        if pn:
+            meta["plate_name"] = pn[:60]
+
+    m_pid = re.search(r";\s*plate_(?:id|index|num)\s*[:=]\s*(\d+)", text, re.IGNORECASE)
+    if m_pid:
+        try:
+            idx_val = int(m_pid.group(1))
+            if idx_val >= 1:
+                meta["plate_index"] = idx_val
+        except ValueError:
+            pass
 
     return meta
 
 
 _CAPTURED_GCODE_LOCK = threading.Lock()
 _CAPTURED_GCODE: dict | None = None
+_CAPTURED_PLATES: list[dict] = []
+_CAPTURE_SEQ = 0
+_ACTIVE_PLATE_STATE: dict = {
+    "index": None,
+    "name": "",
+    "updated_mono": 0.0,
+}
 _ACTIVE_PROJECT_STATE: dict = {
     "path": "",
     "manual_bytes": None,
@@ -333,6 +468,7 @@ _GCODE_DIAG = {
     "last_ctx_info": "",
     "last_capture_error": "",
     "last_project_export_info": "",
+    "last_handoff_action": "",
 }
 
 _ORCA_PROJECT_PROFILE_KEYS = (
@@ -883,13 +1019,12 @@ def _build_project_3mf_from_orca_host(dst_path: str) -> tuple[bool, str]:
         return False, f"3MF-Erzeugung aus orca.host fehlgeschlagen: {exc}"
 
 
-def _extract_orca_input_base_name() -> str:
-    """Read the active project or first object name from orca.host (call on UI thread when possible)."""
+def _extract_orca_project_base_name() -> str:
+    """Read ONLY the active saved project filename stem from orca.host.plater() (empty if unsaved)."""
     try:
         host = getattr(orca, "host", None)
         if host is None:
             return ""
-        # 1. Plater project / plate name
         plater_fn = getattr(host, "plater", None)
         plater = plater_fn() if callable(plater_fn) else plater_fn
         if plater is not None:
@@ -901,10 +1036,24 @@ def _extract_orca_input_base_name() -> str:
                     except Exception:
                         v = None
                 if v and str(v).strip():
-                    stem = os.path.splitext(os.path.basename(str(v).strip()))[0]
-                    if stem:
+                    stem = os.path.splitext(os.path.basename(str(v).strip().replace("\\", "/")))[0]
+                    if stem and stem.lower() not in ("untitled", "unbenannt"):
                         return stem
-        # 2. Active 3D model first object name
+    except Exception:
+        pass
+    return ""
+
+
+def _extract_orca_input_base_name() -> str:
+    """Read the active project or first object name from orca.host (call on UI thread when possible)."""
+    proj_stem = _extract_orca_project_base_name()
+    if proj_stem:
+        return proj_stem
+    try:
+        host = getattr(orca, "host", None)
+        if host is None:
+            return ""
+        # Fallback: Active 3D model first object name
         model_fn = getattr(host, "model", None)
         mdl = model_fn() if callable(model_fn) else model_fn
         if mdl is not None:
@@ -927,16 +1076,155 @@ def _extract_orca_input_base_name() -> str:
     return ""
 
 
-def _build_orca_formatted_filename(base_name: str, raw_bytes: bytes) -> str:
+def _extract_gcode_own_base_name(raw_bytes: bytes) -> str:
+    """Extract the object/model name embedded inside a plate's own G-code."""
+    if not raw_bytes:
+        return ""
+    text = _extract_gcode_meta_text(raw_bytes, window_bytes=524288)
+    for pat in (
+        r";\s*filename\s*=\s*([^\r\n]+)",
+        r";\s*output_filename\s*=\s*([^\r\n]+)",
+        r";\s*object_name\s*=\s*([^\r\n]+)",
+        r"EXCLUDE_OBJECT_DEFINE[^\r\n]*\bNAME=([^\s\r\n]+)",
+        r";\s*printing object\s+([^\r\n]+)",
+    ):
+        m = re.search(pat, text, re.IGNORECASE)
+        if m:
+            raw_cand = m.group(1).strip().strip('"').strip("'")
+            raw_cand = re.sub(
+                r"(?:[_\s]+id[:_]\d+(?:[_\s]+copy[:_\s]\d+)?)$",
+                "",
+                raw_cand,
+                flags=re.IGNORECASE,
+            ).strip()
+            cand = os.path.splitext(os.path.basename(raw_cand))[0].strip()
+            if (
+                cand
+                and not cand.startswith(".")
+                and not cand.startswith("OrcaSlicer")
+                and not re.match(r"^\d+(?:\.\d+)*$", cand)
+            ):
+                return cand
+    return ""
+
+
+def _parse_orca_temp_slot(raw_name: str) -> tuple[str, int | None]:
+    """Parse Orca temp filename like '.45392.0.gcode' -> ('45392', 0) or '.45392.1.gcode' -> ('45392', 1)."""
+    base = os.path.basename(str(raw_name or "").strip())
+    if not base:
+        return "", None
+    m_tmp = re.match(r"^\.?(\d+)\.(\d+)\.(?:gcode|gco|bgcode)$", base, re.IGNORECASE)
+    if m_tmp:
+        return m_tmp.group(1), int(m_tmp.group(2))
+    return "", None
+
+
+def _detect_plate_index_from_name(raw_name: str) -> int | None:
+    """Detect 1-based plate number from Orca temp names (e.g. '.45392.0.gcode' -> 1, '.45392.1.gcode' -> 2) or 'plate_2.gcode'."""
+    _, slot = _parse_orca_temp_slot(raw_name)
+    if slot is not None:
+        return slot + 1
+    base = os.path.basename(str(raw_name or "").strip())
+    if not base:
+        return None
+    m_pl = re.search(r"(?:plate|platte)[_\s-]*(\d+)", base, re.IGNORECASE)
+    if m_pl:
+        val = int(m_pl.group(1))
+        if val >= 1:
+            return val
+    return None
+
+
+def _get_orca_selected_plate_index() -> int | None:
+    """Query OrcaSlicer's host plater for the currently selected 1-based plate index if exposed."""
+    try:
+        host = getattr(orca, "host", None)
+        if host is None:
+            return None
+        plater_fn = getattr(host, "plater", None)
+        plater = plater_fn() if callable(plater_fn) else plater_fn
+        if plater is None:
+            return None
+        for attr in (
+            "get_selected_plate_index",
+            "selected_plate_index",
+            "get_current_plate_index",
+            "current_plate_index",
+            "get_cur_plate_index",
+        ):
+            val = getattr(plater, attr, None)
+            if callable(val):
+                try:
+                    val = val()
+                except Exception:
+                    val = None
+            if isinstance(val, int) and val >= 0:
+                return val + 1
+    except Exception:
+        pass
+    return None
+
+
+def _compute_gcode_fingerprint(raw_bytes: bytes) -> tuple:
+    """Build a strong content fingerprint (size + head/mid/tail slices) to prevent duplicate plate entries."""
+    n = len(raw_bytes)
+    mid = n // 2
+    return (
+        n,
+        raw_bytes[:4096],
+        raw_bytes[max(0, mid - 2048):min(n, mid + 2048)],
+        raw_bytes[-4096:] if n > 4096 else b"",
+    )
+
+
+def _extract_gcode_plate_objects(raw_bytes: bytes) -> tuple[str, ...]:
+    """Extract sorted object/geometry signature from G-code to distinguish plates reliably."""
+    if not raw_bytes:
+        return ()
+    text = _extract_gcode_meta_text(raw_bytes, window_bytes=524288)
+    objs: list[str] = []
+    for m in re.finditer(r"EXCLUDE_OBJECT_DEFINE[^\r\n]*\bNAME=([^\s\r\n]+)", text, re.IGNORECASE):
+        nm = m.group(1).strip().strip('"').strip("'")
+        if nm:
+            objs.append(nm)
+    if not objs:
+        for m in re.finditer(r";\s*printing object\s+([^\r\n]+)", text, re.IGNORECASE):
+            nm = m.group(1).strip().strip('"').strip("'")
+            if nm:
+                objs.append(nm)
+    if objs:
+        return tuple(sorted(set(objs)))
+
+    # Fallback structural signature when slicer/printer emits no EXCLUDE_OBJECT comments
+    struct_bits: list[str] = []
+    for pat, prefix in (
+        (r";\s*total layer number\s*[:=]\s*(\d+)", "layers"),
+        (r";\s*max_z_height\s*[:=]\s*([0-9]+(?:[.,][0-9]+)?)", "maxz"),
+        (r";\s*model_id\s*[:=]\s*([^\r\n]+)", "mid"),
+    ):
+        m = re.search(pat, text, re.IGNORECASE)
+        if m:
+            struct_bits.append(f"{prefix}:{m.group(1).strip()}")
+    return tuple(struct_bits)
+
+
+def _build_orca_formatted_filename(
+    base_name: str,
+    raw_bytes: bytes,
+    plate_index: int | None = None,
+    plate_name: str = "",
+) -> str:
     """Build OrcaSlicer's output filename using filename_format + G-code header/footer metadata."""
     if not raw_bytes:
         return f"{base_name}.gcode" if base_name else f"OrcaSlicer_{datetime.now().strftime('%Y%m%d_%H%M%S')}.gcode"
 
-    head = raw_bytes[:262144]
-    tail = raw_bytes[-131072:] if len(raw_bytes) > 262144 else b""
-    text = (head + b"\n" + tail).decode("utf-8", errors="ignore")
-
+    text = _extract_gcode_meta_text(raw_bytes, window_bytes=524288)
     meta = parse_gcode_quick_meta(raw_bytes)
+    if not plate_name:
+        plate_name = str(meta.get("plate_name") or "").strip()
+    if plate_index is None:
+        plate_index = meta.get("plate_index")
+
     m_fmt = re.search(r";\s*filename_format\s*=\s*([^\r\n]+)", text, re.IGNORECASE)
     fmt = m_fmt.group(1).strip() if m_fmt else ""
 
@@ -950,7 +1238,6 @@ def _build_orca_formatted_filename(base_name: str, raw_bytes: bytes) -> str:
     m_noz = re.search(r";\s*nozzle_diameter\s*=\s*([0-9]+(?:[.,][0-9]+)?)", text, re.IGNORECASE)
     nozzle = m_noz.group(1).replace(",", ".") if m_noz else ""
 
-    # Kompakte Druckzeit wie Orca (z. B. "8h39m" ab 1h, "30m37s" unter 1h)
     compact_time = ""
     if meta.get("print_time"):
         low_pt = meta["print_time"].lower()
@@ -959,60 +1246,70 @@ def _build_orca_formatted_filename(base_name: str, raw_bytes: bytes) -> str:
         compact_time = "".join(f"{n}{u}" for n, u in parts_t)
 
     weight_str = ""
-    if meta.get("weight_g"):
+    weight_int_str = ""
+    if meta.get("weight_g_float"):
+        w_val = float(meta["weight_g_float"])
+        weight_str = f"{w_val:.1f}".rstrip("0").rstrip(".") if w_val >= 100 else f"{w_val:.1f}"
+        weight_int_str = str(int(round(w_val)))
+    elif meta.get("weight_g"):
         try:
             w_val = float(meta["weight_g"])
             weight_str = f"{w_val:.1f}".rstrip("0").rstrip(".") if w_val >= 100 else f"{w_val:.1f}"
+            weight_int_str = str(int(round(w_val)))
         except ValueError:
             weight_str = str(meta["weight_g"])
+            weight_int_str = weight_str
 
     if not base_name:
-        for pat in (
-            r";\s*filename\s*=\s*([^\r\n]+)",
-            r";\s*output_filename\s*=\s*([^\r\n]+)",
-            r";\s*object_name\s*=\s*([^\r\n]+)",
-            r"EXCLUDE_OBJECT_DEFINE[^\r\n]*\bNAME=([^\s\r\n]+)",
-            r";\s*printing object\s+([^\r\n]+)",
-        ):
-            m = re.search(pat, text, re.IGNORECASE)
-            if m:
-                raw_cand = m.group(1).strip().strip('"').strip("'")
-                raw_cand = re.sub(
-                    r"(?:[_\s]+id[:_]\d+(?:[_\s]+copy[:_\s]\d+)?)$",
-                    "",
-                    raw_cand,
-                    flags=re.IGNORECASE,
-                ).strip()
-                cand = os.path.splitext(os.path.basename(raw_cand))[0].strip()
-                if (
-                    cand
-                    and not cand.startswith(".")
-                    and not cand.startswith("OrcaSlicer")
-                    and not re.match(r"^\d+(?:\.\d+)*$", cand)
-                ):
-                    base_name = cand
-                    break
+        base_name = _extract_gcode_own_base_name(raw_bytes)
 
+    plate_idx_str = str(plate_index) if plate_index else ""
     if fmt and base_name:
         rendered = fmt
+        has_plate_token = bool(re.search(r"[\{\[]plate_(?:name|index)[\}\]]", fmt, re.IGNORECASE))
+        effective_base = base_name
+        if not has_plate_token:
+            if plate_name and plate_name.lower() not in base_name.lower():
+                effective_base = f"{base_name}_{plate_name}"
+            elif (
+                plate_index
+                and plate_index > 1
+                and f"platte{plate_index}" not in base_name.lower()
+                and f"plate{plate_index}" not in base_name.lower()
+            ):
+                effective_base = f"{base_name}_Platte{plate_index}"
         repls = {
-            "{input_filename_base}": base_name,
-            "[input_filename_base]": base_name,
+            "{input_filename_base}": effective_base,
+            "[input_filename_base]": effective_base,
             "{filament_type[0]}": fil_type,
             "{filament_type[initial_tool]}": fil_type,
             "[filament_type[0]]": fil_type,
             "{total_weight}": weight_str,
             "[total_weight]": weight_str,
+            "{weight}": weight_str,
+            "[weight]": weight_str,
+            "{filament_weight}": weight_str,
+            "{used_filament_g}": weight_str,
+            "{total_filament_used_g}": weight_str,
+            "{int(total_weight)}": weight_int_str,
+            "{round(total_weight)}": weight_int_str,
             "{print_time}": compact_time,
             "[print_time]": compact_time,
             "{layer_height}": str(meta.get("layer_height") or ""),
             "{nozzle_diameter[0]}": nozzle,
-            "{plate_name}": "",
+            "{plate_name}": plate_name,
+            "[plate_name]": plate_name,
+            "{plate_index}": plate_idx_str,
+            "[plate_index]": plate_idx_str,
         }
         for k, v in repls.items():
             rendered = rendered.replace(k, v)
-        # Nicht aufgelöste Platzhalter entfernen & doppelte Trennzeichen säubern
+        if weight_str:
+            rendered = re.sub(r"\{[^}]*weight[^}]*\}", weight_str, rendered, flags=re.IGNORECASE)
+        if compact_time:
+            rendered = re.sub(r"\{[^}]*print_time[^}]*\}", compact_time, rendered, flags=re.IGNORECASE)
         rendered = re.sub(r"\{[^}]*\}|\[[^\]]*\]", "", rendered)
+        rendered = re.sub(r"(?:^|[_-])g(?=[_-]|\.)", "", rendered)
         rendered = re.sub(r"[_-]{2,}", "_", rendered).strip(" _-.")
         if rendered:
             if not rendered.lower().endswith((".gcode", ".gco", ".bgcode", ".3mf")):
@@ -1021,6 +1318,10 @@ def _build_orca_formatted_filename(base_name: str, raw_bytes: bytes) -> str:
 
     if base_name:
         parts = [base_name]
+        if plate_name:
+            parts.append(plate_name)
+        elif plate_index and plate_index > 1:
+            parts.append(f"Platte{plate_index}")
         if fil_type:
             parts.append(fil_type)
         if weight_str:
@@ -1032,7 +1333,12 @@ def _build_orca_formatted_filename(base_name: str, raw_bytes: bytes) -> str:
     return f"OrcaSlicer_{datetime.now().strftime('%Y%m%d_%H%M%S')}.gcode"
 
 
-def _resolve_clean_gcode_filename(raw_name: str, raw_bytes: bytes) -> str:
+def _resolve_clean_gcode_filename(
+    raw_name: str,
+    raw_bytes: bytes,
+    plate_index: int | None = None,
+    plate_name: str = "",
+) -> str:
     """Turn Orca temp names like '.45392.0.gcode' or '.OrcaSlicer.upload....' into the real output filename."""
     base = os.path.basename(str(raw_name or "").strip())
     is_temp = (
@@ -1047,31 +1353,211 @@ def _resolve_clean_gcode_filename(raw_name: str, raw_bytes: bytes) -> str:
             base += ".gcode"
         return base
 
-    input_base = _extract_orca_input_base_name()
-    return _build_orca_formatted_filename(input_base, raw_bytes)
+    # Saved project name takes priority; for unsaved projects, prefer THIS plate's own object name from G-code
+    # before falling back to Orca's first model object (prevents Plate 2 from inheriting Plate 1's object name).
+    proj_base = _extract_orca_project_base_name()
+    own_base = _extract_gcode_own_base_name(raw_bytes)
+    if proj_base:
+        input_base = proj_base
+        effective_plate_index = plate_index
+    elif own_base:
+        input_base = own_base
+        first_host_obj = (_extract_orca_input_base_name() or "").lower()
+        effective_plate_index = plate_index if (plate_index and plate_index > 1 and own_base.lower() == first_host_obj) else None
+    else:
+        input_base = _extract_orca_input_base_name()
+        effective_plate_index = plate_index
+
+    return _build_orca_formatted_filename(
+        input_base,
+        raw_bytes,
+        plate_index=effective_plate_index,
+        plate_name=plate_name,
+    )
 
 
-def store_captured_gcode_bytes(raw_bytes: bytes, filename: str) -> bool:
-    """Store G-code bytes directly into the assignment buffer."""
+def clear_captured_plates():
+    """Clear all captured plates (e.g. on project switch or manual reset)."""
     global _CAPTURED_GCODE
+    with _CAPTURED_GCODE_LOCK:
+        _CAPTURED_PLATES.clear()
+        _CAPTURED_GCODE = None
+
+
+def store_captured_gcode_bytes(
+    raw_bytes: bytes,
+    filename: str,
+    raw_source_path: str = "",
+    plate_index: int | None = None,
+    plate_name: str = "",
+    manual: bool = False,
+) -> bool:
+    """Store G-code bytes into the multi-plate buffer, keeping plates across both batch and sequential single-plate slicing."""
+    global _CAPTURED_GCODE, _CAPTURE_SEQ
     if not raw_bytes:
         return False
-    clean_name = _resolve_clean_gcode_filename(filename, raw_bytes)
+
     meta = parse_gcode_quick_meta(raw_bytes)
+    obj_sig = _extract_gcode_plate_objects(raw_bytes)
+    temp_pid, temp_slot = _parse_orca_temp_slot(raw_source_path)
+    if temp_slot is None:
+        temp_pid, temp_slot = _parse_orca_temp_slot(filename)
+
+    explicit_name_idx = _detect_plate_index_from_name(raw_source_path) or _detect_plate_index_from_name(filename)
+    gcode_idx = meta.get("plate_index")
+    fp = _compute_gcode_fingerprint(raw_bytes)
+    now_mono = time.monotonic()
+    host_plate_idx = _get_orca_selected_plate_index()
+
     with _CAPTURED_GCODE_LOCK:
-        _CAPTURED_GCODE = {
+        # 1. Identical G-code bytes already captured -> NEVER duplicate into a second phantom plate!
+        if not manual:
+            for existing in _CAPTURED_PLATES:
+                if existing.get("fingerprint") == fp:
+                    existing["captured_mono"] = now_mono
+                    _CAPTURED_GCODE = existing
+                    _GCODE_DIAG["last_capture_error"] = ""
+                    return True
+
+        active_idx = _ACTIVE_PLATE_STATE.get("index") or host_plate_idx
+        active_name = str(_ACTIVE_PLATE_STATE.get("name") or "").strip()
+        active_updated = float(_ACTIVE_PLATE_STATE.get("updated_mono") or 0.0)
+
+        resolved_idx: int
+        resolved_name = str(plate_name or meta.get("plate_name") or "").strip()
+
+        if manual:
+            resolved_idx = (max((int(p.get("plate_index") or 0) for p in _CAPTURED_PLATES), default=0) + 1)
+            plate_key = f"manual_{_CAPTURE_SEQ + 1}"
+        elif temp_slot is not None and temp_slot >= 1:
+            # Multi-plate batch slice (e.g. .45392.1.gcode -> Plate 2):
+            # If slot 0 of the exact same batch was placed at another index (because Plate 2 was selected),
+            # restore that slot-0 entry to plate_1 so slot 1 never overwrites it.
+            if temp_pid:
+                for p in _CAPTURED_PLATES:
+                    if (
+                        p.get("temp_pid") == temp_pid
+                        and p.get("temp_slot") == 0
+                        and (now_mono - float(p.get("captured_mono") or 0.0)) < 120.0
+                        and p.get("plate_key") != "plate_1"
+                    ):
+                        # Remove any older plate_1 before moving this fresh batch slot 0 to plate_1
+                        _CAPTURED_PLATES[:] = [x for x in _CAPTURED_PLATES if x is p or x.get("plate_key") != "plate_1"]
+                        p["plate_index"] = 1
+                        p["plate_key"] = "plate_1"
+                        if not p.get("plate_name"):
+                            p["plate_label"] = "Platte 1"
+                        break
+            resolved_idx = temp_slot + 1
+            plate_key = f"plate_{resolved_idx}"
+        elif plate_index is not None and int(plate_index) >= 2:
+            resolved_idx = int(plate_index)
+            plate_key = f"plate_{resolved_idx}"
+        elif gcode_idx is not None and int(gcode_idx) >= 2:
+            resolved_idx = int(gcode_idx)
+            plate_key = f"plate_{resolved_idx}"
+        else:
+            # Single-plate slice (Orca typically reuses '.PID.0.gcode' for whichever single plate is sliced!)
+            # Strategy:
+            # a) If PlateSelected tracked an active plate index, prefer that index (unless an already captured
+            #    plate at that index has different objects AND PlateSelected didn't fire since that capture).
+            # b) Otherwise match by G-code object signature (re-slicing same plate updates it in place;
+            #    slicing a different plate later appends it without deleting previous plates!).
+            matched_by_obj = None
+            if obj_sig:
+                for existing in _CAPTURED_PLATES:
+                    if existing.get("obj_sig") and existing.get("obj_sig") == obj_sig:
+                        matched_by_obj = existing
+                        break
+
+            if active_idx is not None:
+                target_key = f"plate_{int(active_idx)}"
+                existing_at_active = next((p for p in _CAPTURED_PLATES if p.get("plate_key") == target_key), None)
+                if (
+                    existing_at_active is not None
+                    and obj_sig
+                    and existing_at_active.get("obj_sig")
+                    and existing_at_active.get("obj_sig") != obj_sig
+                    and active_updated <= float(existing_at_active.get("captured_mono") or 0.0)
+                ):
+                    # Different objects arrived on the same temp slot without a new PlateSelected event ->
+                    # don't overwrite the previous plate!
+                    if matched_by_obj is not None:
+                        resolved_idx = int(matched_by_obj.get("plate_index") or 1)
+                        plate_key = str(matched_by_obj.get("plate_key"))
+                    else:
+                        resolved_idx = max((int(p.get("plate_index") or 0) for p in _CAPTURED_PLATES), default=0) + 1
+                        plate_key = f"plate_{resolved_idx}"
+                else:
+                    resolved_idx = int(active_idx)
+                    plate_key = target_key
+                    if not resolved_name and active_name:
+                        resolved_name = active_name
+            elif matched_by_obj is not None:
+                resolved_idx = int(matched_by_obj.get("plate_index") or 1)
+                plate_key = str(matched_by_obj.get("plate_key"))
+            else:
+                if not _CAPTURED_PLATES:
+                    resolved_idx = int(explicit_name_idx or plate_index or gcode_idx or 1)
+                elif obj_sig and any(p.get("obj_sig") for p in _CAPTURED_PLATES):
+                    # Existing plates have different object signatures -> new plate!
+                    resolved_idx = max((int(p.get("plate_index") or 0) for p in _CAPTURED_PLATES), default=0) + 1
+                else:
+                    resolved_idx = int(explicit_name_idx or plate_index or gcode_idx or 1)
+                plate_key = f"plate_{resolved_idx}"
+
+        clean_name = _resolve_clean_gcode_filename(
+            filename,
+            raw_bytes,
+            plate_index=resolved_idx,
+            plate_name=resolved_name,
+        )
+
+        _CAPTURE_SEQ += 1
+        plate_label = resolved_name or f"Platte {resolved_idx}"
+        entry = {
+            "capture_id": _CAPTURE_SEQ,
+            "plate_key": plate_key,
+            "plate_index": resolved_idx,
+            "plate_name": resolved_name,
+            "plate_label": plate_label,
+            "obj_sig": obj_sig,
+            "temp_pid": temp_pid,
+            "temp_slot": temp_slot,
+            "fingerprint": fp,
+            "captured_mono": now_mono,
             "bytes": raw_bytes,
             "filename": clean_name,
             "size": len(raw_bytes),
             "meta": meta,
             "captured_at": datetime.now().strftime("%H:%M:%S"),
             "prompted": False,
+            "notified": False,
+            "sent_to": "",
         }
+
+        replaced = False
+        for i, existing in enumerate(_CAPTURED_PLATES):
+            if existing.get("plate_key") == plate_key:
+                _CAPTURED_PLATES[i] = entry
+                replaced = True
+                break
+        if not replaced:
+            _CAPTURED_PLATES.append(entry)
+        _CAPTURED_PLATES.sort(key=lambda p: (int(p.get("plate_index") or 999), int(p.get("capture_id") or 0)))
+
+        _CAPTURED_GCODE = entry
+
     _GCODE_DIAG["last_capture_error"] = ""
     return True
 
 
-def store_captured_gcode(gcode_path: str, output_name: str = "") -> bool:
+def store_captured_gcode(
+    gcode_path: str,
+    output_name: str = "",
+    plate_index: int | None = None,
+    plate_name: str = "",
+) -> bool:
     """Read freshly sliced G-code from Orca's gcode_dir or temp dir into memory."""
     if not gcode_path or not os.path.isfile(gcode_path):
         _GCODE_DIAG["last_capture_error"] = f"Pfad nicht gefunden: {gcode_path}"
@@ -1082,7 +1568,13 @@ def store_captured_gcode(gcode_path: str, output_name: str = "") -> bool:
         if not raw_bytes:
             _GCODE_DIAG["last_capture_error"] = "G-Code-Datei ist leer."
             return False
-        return store_captured_gcode_bytes(raw_bytes, output_name or gcode_path)
+        return store_captured_gcode_bytes(
+            raw_bytes,
+            output_name or gcode_path,
+            raw_source_path=gcode_path,
+            plate_index=plate_index,
+            plate_name=plate_name,
+        )
     except Exception as exc:
         _GCODE_DIAG["last_capture_error"] = str(exc)
         return False
@@ -1464,6 +1956,50 @@ def build_order_card_view(order: dict, device_by_id: dict[int, dict] | None = No
     planned_printers = extract_order_planned_printers(order, device_by_id)
     positions_raw = order.get("positions") if isinstance(order.get("positions"), list) else []
 
+    enriched_positions = []
+    for p in positions_raw:
+        if not isinstance(p, dict):
+            continue
+        p_dev = _resolve_device_name(p.get("device_name"), p.get("device_id"), device_by_id)
+        enriched_positions.append(
+            {
+                "id": p.get("id"),
+                "title": str(p.get("title") or "Position").strip(),
+                "device_name": p_dev,
+            }
+        )
+
+    raw_folders = order.get("model_folders")
+    model_folders = [
+        {
+            "id": f.get("id"),
+            "name": str(f.get("name") or f"Ordner #{f.get('id')}").strip(),
+            "position_id": f.get("position_id") or "",
+        }
+        for f in (raw_folders if isinstance(raw_folders, list) else [])
+        if isinstance(f, dict) and f.get("id") is not None
+    ]
+
+    raw_files = order.get("model_files")
+    manufacturing_files = [
+        {
+            "id": str(mf.get("id") or ""),
+            "original_name": str(mf.get("original_name") or mf.get("filename") or "Projektdatei"),
+            "revision": int(mf.get("revision") or 1),
+            "position_id": str(mf.get("position_id") or ""),
+        }
+        for mf in (raw_files if isinstance(raw_files, list) else [])
+        if isinstance(mf, dict)
+        and mf.get("id")
+        and (
+            mf.get("file_role") == "manufacturing"
+            or (
+                mf.get("file_role") == "model"
+                and str(mf.get("ext") or "").lower() == "3mf"
+            )
+        )
+    ]
+
     return {
         "id": order.get("id"),
         "order_number": str(order.get("order_number") or f"#{order.get('id')}").strip(),
@@ -1475,7 +2011,10 @@ def build_order_card_view(order: dict, device_by_id: dict[int, dict] | None = No
         "priority_label": ORDER_PRIORITY_LABELS.get(priority, priority),
         "due_label": due_label,
         "quantity": int(order.get("quantity") or 1),
-        "positions_count": int(order.get("positions_count") or len(positions_raw)),
+        "positions_count": int(order.get("positions_count") or len(enriched_positions)),
+        "positions": enriched_positions,
+        "model_folders": model_folders,
+        "manufacturing_files": manufacturing_files,
         "device_name": ", ".join(planned_printers),
         "planned_printers": planned_printers,
         "material_label": material_label,
@@ -1970,8 +2509,119 @@ MONITOR_PAGE_HTML = r"""<!doctype html>
     .o-card {
       background: var(--surface); border: 1px solid var(--border); border-radius: 14px;
       padding: 14px 16px; display: flex; flex-direction: column; gap: 8px;
+      cursor: pointer; transition: border-color .14s ease, background .14s ease, box-shadow .14s ease;
     }
-    .o-card.active { border-color: rgba(59, 130, 246, 0.45); }
+    .o-card:hover { border-color: rgba(148, 163, 184, 0.42); background: rgba(24, 34, 53, 0.85); }
+    .o-card.active { border-color: rgba(59, 130, 246, 0.35); }
+    .o-card.selected {
+      border-color: #3b82f6;
+      background: linear-gradient(180deg, rgba(37, 99, 235, 0.2), rgba(18, 26, 41, 0.96));
+      box-shadow: 0 0 0 1px rgba(59, 130, 246, 0.45), 0 6px 20px rgba(37, 99, 235, 0.16);
+    }
+    .o-sel-badge {
+      display: inline-flex; align-items: center; gap: 4px;
+      padding: 2px 8px; border-radius: 999px; font-size: 10px; font-weight: 800;
+      background: #2563eb; color: #fff;
+    }
+    .o-printer.match {
+      border-color: rgba(52, 211, 153, 0.5); background: rgba(16, 185, 129, 0.16); color: #34d399;
+    }
+
+    /* Integrated Slicer / Project Header in Aufträge */
+    .proj-hdr-card {
+      background: var(--surface); border: 1px solid var(--border); border-radius: 15px;
+      padding: 13px 15px; display: flex; flex-direction: column; gap: 9px; margin-bottom: 12px;
+    }
+    .proj-hdr-top {
+      display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between; gap: 8px;
+    }
+    .proj-pills { display: flex; flex-wrap: wrap; align-items: center; gap: 7px; }
+    .s-pill {
+      display: inline-flex; align-items: center; gap: 5px;
+      padding: 4px 11px; border-radius: 999px; font-size: 11.5px; font-weight: 700;
+      font-family: ui-monospace, Consolas, monospace;
+      background: rgba(59, 130, 246, 0.15); border: 1px solid rgba(59, 130, 246, 0.4); color: #93c5fd;
+    }
+    .s-pill.ok {
+      background: rgba(16, 185, 129, 0.16); border-color: rgba(52, 211, 153, 0.48); color: #34d399;
+    }
+    .s-pill.warn {
+      background: rgba(245, 158, 11, 0.14); border-color: rgba(251, 191, 36, 0.45); color: #fbbf24;
+      font-family: ui-sans-serif, system-ui, sans-serif;
+    }
+    .proj-hdr-actions { display: flex; align-items: center; gap: 6px; flex-wrap: wrap; }
+    .file-pick-btn {
+      display: inline-flex; align-items: center; gap: 4px; padding: 5px 10px; border-radius: 9px;
+      border: 1px solid var(--border); background: var(--surface-2); color: #cbd5e1;
+      font-size: 11px; font-weight: 600; cursor: pointer;
+    }
+    .file-pick-btn:hover { border-color: #60a5fa; color: #fff; }
+    .hdr-plates-list {
+      display: flex; flex-direction: column; gap: 4px;
+      padding: 7px 9px; border-radius: 10px; background: var(--surface-3); border: 1px solid var(--border);
+    }
+    .hdr-plates-top {
+      display: flex; align-items: center; justify-content: space-between; font-size: 10.5px; color: var(--muted); font-weight: 600;
+    }
+    .hdr-plate-row {
+      display: flex; align-items: center; justify-content: space-between; gap: 8px;
+      padding: 4px 8px; border-radius: 7px; background: rgba(24, 34, 53, 0.72); font-size: 11.5px;
+    }
+    .hdr-plate-left {
+      display: inline-flex; align-items: center; gap: 7px; min-width: 0; cursor: pointer; color: #e2e8f0; font-weight: 600;
+    }
+    .hdr-plate-left input[type="checkbox"] { accent-color: #2563eb; cursor: pointer; margin: 0; }
+    .hdr-plate-fname {
+      font-family: ui-monospace, Consolas, monospace; font-size: 11px; color: #cbd5e1;
+      overflow: hidden; text-overflow: ellipsis; white-space: nowrap; max-width: 380px;
+    }
+    .hdr-plate-right {
+      display: inline-flex; align-items: center; gap: 8px; flex-shrink: 0;
+      font-family: ui-monospace, Consolas, monospace; font-size: 11px; color: var(--muted);
+    }
+    .hdr-plate-rm {
+      background: transparent; border: none; color: var(--subtle); cursor: pointer; font-size: 14px; line-height: 1; padding: 0 3px;
+    }
+    .hdr-plate-rm:hover { color: var(--red); }
+    .hdr-proj-row {
+      display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between; gap: 8px;
+      padding-top: 6px; border-top: 1px solid rgba(148, 163, 184, 0.1); font-size: 11.5px;
+    }
+    .hdr-proj-chk {
+      display: inline-flex; align-items: center; gap: 7px; cursor: pointer; color: #e2e8f0; font-weight: 600;
+    }
+    .hdr-proj-chk input[type="checkbox"] { accent-color: #2563eb; cursor: pointer; margin: 0; }
+    .hdr-link-btn {
+      background: transparent; border: none; color: #93c5fd; font-size: 11px; font-weight: 600;
+      cursor: pointer; text-decoration: underline; padding: 0 3px;
+    }
+
+    /* Integrated Bottom Send Panel */
+    .send-dock-card {
+      margin-top: 14px; background: var(--surface); border: 1px solid rgba(59, 130, 246, 0.35);
+      border-radius: 15px; padding: 14px 16px; display: flex; flex-direction: column; gap: 10px;
+    }
+    .send-grid { display: grid; grid-template-columns: repeat(auto-fit, minmax(210px, 1fr)); gap: 10px; }
+    .send-field label { display: block; font-size: 11px; font-weight: 600; color: #cbd5e1; margin-bottom: 4px; }
+    .send-field input, .send-field select {
+      width: 100%; padding: 7px 10px; border-radius: 9px;
+      border: 1px solid var(--border); background: var(--surface-3); color: var(--text); font-size: 12px; outline: none;
+    }
+    .send-field input:focus, .send-field select:focus { border-color: var(--blue); }
+    .send-field input:disabled { opacity: 0.55; }
+    .send-footer {
+      display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between; gap: 10px;
+      padding-top: 8px; border-top: 1px solid rgba(148, 163, 184, 0.12);
+    }
+    .send-target-info { font-size: 12px; color: var(--muted); }
+    .send-target-info strong { color: #f8fafc; }
+    .send-primary-btn {
+      padding: 9px 18px; border-radius: 10px; border: 1px solid #3b82f6;
+      background: #2563eb; color: #fff; font-size: 12.5px; font-weight: 700; cursor: pointer;
+      display: inline-flex; align-items: center; gap: 6px; transition: background .14s;
+    }
+    .send-primary-btn:hover:not(:disabled) { background: #1d4ed8; }
+    .send-primary-btn:disabled { opacity: 0.45; cursor: not-allowed; }
     .o-head { display: flex; align-items: flex-start; justify-content: space-between; gap: 8px; }
     .o-num { font-family: ui-monospace, monospace; font-size: 11px; font-weight: 700; color: #93c5fd; }
     .o-title { font-size: 14px; font-weight: 700; color: #f8fafc; margin-top: 2px; }
@@ -2008,6 +2658,14 @@ MONITOR_PAGE_HTML = r"""<!doctype html>
     }
     .cfg-field input:focus { border-color: var(--blue); }
     .cfg-actions { display: flex; flex-wrap: wrap; gap: 8px; padding-top: 4px; }
+    .cfg-check-row {
+      display: flex; align-items: flex-start; gap: 9px; padding: 8px 10px; border-radius: 10px;
+      border: 1px solid var(--border); background: var(--surface-3); cursor: pointer;
+    }
+    .cfg-check-row:hover { border-color: rgba(148, 163, 184, 0.35); }
+    .cfg-check-row input[type="checkbox"] { margin: 2px 0 0; accent-color: #2563eb; cursor: pointer; }
+    .cfg-check-title { font-size: 12px; font-weight: 700; color: #e2e8f0; }
+    .cfg-check-desc { font-size: 11px; color: var(--muted); margin-top: 2px; }
     .ctrl-btn:disabled { opacity: 0.55; cursor: not-allowed; }
     .ctrl-btn.danger {
       background: var(--red-soft); border-color: rgba(244, 63, 94, 0.45); color: var(--red);
@@ -2041,20 +2699,20 @@ MONITOR_PAGE_HTML = r"""<!doctype html>
         </div>
 
         <nav class="sb-nav" role="tablist" aria-label="ForgeBase Bereiche">
-          <button id="tabBtnMonitor" type="button" class="nav-item active" data-tab="monitor">
-            <span class="nav-left">
-              <svg class="nav-icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><rect x="2" y="3" width="20" height="14" rx="2"/><path d="M8 21h8M12 17v4"/><path d="M6 11h3l2-3 2 5 2-2h3"/></svg>
-              <span>Monitor</span>
-            </span>
-            <span id="badgeMonitor" class="nav-badge">0</span>
-          </button>
-
-          <button id="tabBtnOrders" type="button" class="nav-item" data-tab="orders">
+          <button id="tabBtnOrders" type="button" class="nav-item active" data-tab="orders">
             <span class="nav-left">
               <svg class="nav-icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><rect x="8" y="2" width="8" height="4" rx="1"/><path d="M16 4h2a2 2 0 0 1 2 2v14a2 2 0 0 1-2 2H6a2 2 0 0 1-2-2V6a2 2 0 0 1 2-2h2"/><path d="M9 12h6M9 16h6"/></svg>
               <span>Aufträge</span>
             </span>
             <span id="badgeOrders" class="nav-badge">0</span>
+          </button>
+
+          <button id="tabBtnMonitor" type="button" class="nav-item" data-tab="monitor">
+            <span class="nav-left">
+              <svg class="nav-icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><rect x="2" y="3" width="20" height="14" rx="2"/><path d="M8 21h8M12 17v4"/><path d="M6 11h3l2-3 2 5 2-2h3"/></svg>
+              <span>Monitor</span>
+            </span>
+            <span id="badgeMonitor" class="nav-badge">0</span>
           </button>
 
           <button id="tabBtnConfig" type="button" class="nav-item" data-tab="config">
@@ -2080,11 +2738,11 @@ MONITOR_PAGE_HTML = r"""<!doctype html>
     <main class="main-pane">
       <div class="main-inner">
         <div class="page-header">
-          <h1 id="pageTitle" class="page-title">FDM-Monitor</h1>
+          <h1 id="pageTitle" class="page-title">Aufträge</h1>
 
           <div class="controls-col">
             <div class="controls-row">
-              <button id="monitorOnlyBtn" type="button" class="toggle-pill on" title="Nur Drucker mit aktivem Überwachungsmonitor zeigen">
+              <button id="monitorOnlyBtn" type="button" class="toggle-pill on hidden" title="Nur Drucker mit aktivem Überwachungsmonitor zeigen">
                 <span class="toggle-knob"></span>
                 <span>Nur Monitor</span>
               </button>
@@ -2102,8 +2760,102 @@ MONITOR_PAGE_HTML = r"""<!doctype html>
 
         <div id="globalError" class="banner err hidden"></div>
 
-        <!-- SUB-TAB 1: MONITOR -->
-        <section id="panelMonitor">
+        <!-- SUB-TAB 1: AUFTRÄGE (INTEGRIERTER HEADER + AUSWAHL + DIREKTVERSAND) -->
+        <section id="panelOrders">
+          <!-- Projekt- & Slicer-Header ganz oben -->
+          <div class="proj-hdr-card">
+            <div class="proj-hdr-top">
+              <div id="hdrMetaPills" class="proj-pills">
+                <span class="s-pill warn">Noch keine Platte geslicet</span>
+              </div>
+              <div class="proj-hdr-actions">
+                <label class="file-pick-btn" title="G-Code oder .gcode.3mf manuell hinzufügen">
+                  📄 G-Code wählen
+                  <input id="hdrManualGcodeInput" type="file" accept=".gcode,.gco,.bgcode,.3mf" style="display:none;" />
+                </label>
+                <label class="file-pick-btn" title="Orca Projekt-.3mf manuell wählen">
+                  📦 Projekt-.3mf
+                  <input id="hdrManualProjInput" type="file" accept=".3mf" style="display:none;" />
+                </label>
+              </div>
+            </div>
+
+            <div id="hdrPlatesBox" class="hdr-plates-list hidden">
+              <div class="hdr-plates-top">
+                <span id="hdrPlatesTitle">Erfasste Druckplatten</span>
+                <button id="hdrClearPlatesBtn" type="button" class="hdr-link-btn">Alle verwerfen</button>
+              </div>
+              <div id="hdrPlatesRows"></div>
+            </div>
+
+            <div class="hdr-proj-row">
+              <label class="hdr-proj-chk">
+                <input id="hdrIncludeProjChk" type="checkbox" checked />
+                <span>Projekt-.3mf mitsenden (Modell / CAD Daten + Profil-Steckbrief)</span>
+              </label>
+              <div style="display:flex;align-items:center;gap:6px;">
+                <span id="hdrProjStatus" style="font-size:11px;color:var(--muted);">Prüfe Projekt-.3mf…</span>
+                <button id="hdrClearManualProjBtn" type="button" class="hdr-link-btn hidden">Zurücksetzen</button>
+              </div>
+            </div>
+          </div>
+
+          <div class="orders-toolbar" style="margin-bottom: 12px;">
+            <input id="orderSearch" type="text" class="search-input" placeholder="Auftrag suchen (Nummer, Titel, Kunde, Drucker, Material)…" />
+            <div class="filter-group">
+              <button type="button" class="filter-pill active" data-ofilter="all" id="ofAll">Alle</button>
+              <button type="button" class="filter-pill" data-ofilter="active" id="ofActive">Aktiv</button>
+              <button type="button" class="filter-pill" data-ofilter="open" id="ofOpen">Offen</button>
+            </div>
+          </div>
+
+          <div id="ordersContent"></div>
+
+          <!-- Integrierte Sende-Leiste unten -->
+          <div id="sendDockCard" class="send-dock-card">
+            <div class="send-grid">
+              <div class="send-field">
+                <label for="inlinePosSelect">Position im Auftrag</label>
+                <select id="inlinePosSelect"></select>
+              </div>
+              <div class="send-field">
+                <label for="inlineFolderSelect">Ziel-Ordner (Modell / CAD Daten)</label>
+                <select id="inlineFolderSelect"></select>
+              </div>
+              <div class="send-field">
+                <label for="inlineNoteInput">Notiz / Revision (optional)</label>
+                <input id="inlineNoteInput" type="text" placeholder="z. B. Platte 1, 0.2mm PLA…" />
+              </div>
+            </div>
+
+            <div id="inlineNewFolderWrap" class="send-field hidden">
+              <label for="inlineNewFolderInput">Neuer Modell-Ordner (wird direkt angelegt)</label>
+              <input id="inlineNewFolderInput" type="text" placeholder="z. B. Raumschiff, Elinea, Baugruppe A…" />
+            </div>
+
+            <div id="inlineSingleRow" class="send-grid hidden">
+              <div class="send-field">
+                <label for="inlineFilenameInput">Dateiname (Fertigungsdaten)</label>
+                <input id="inlineFilenameInput" type="text" placeholder="druckjob.gcode" />
+              </div>
+              <div id="inlineReplaceWrap" class="send-field hidden">
+                <label for="inlineReplaceSelect">Bestehende Datei ersetzen (optional · Rev. +1)</label>
+                <select id="inlineReplaceSelect"></select>
+              </div>
+            </div>
+
+            <div id="inlineSendBanner" class="banner hidden"></div>
+            <div id="inlineProfileBox" class="banner ok hidden"></div>
+
+            <div class="send-footer">
+              <div id="inlineTargetInfo" class="send-target-info">Klicke oben einen Auftrag an, um ihn auszuwählen.</div>
+              <button id="inlineSendBtn" type="button" class="send-primary-btn" disabled>⚡ An diesen Auftrag senden</button>
+            </div>
+          </div>
+        </section>
+
+        <!-- SUB-TAB 2: MONITOR -->
+        <section id="panelMonitor" class="hidden">
           <div class="kpi-bar" style="margin-bottom: 12px;">
             <div class="kpi-group">
               <span id="kpiTotal" class="kpi-pill">FDM-Drucker: 0 / 0</span>
@@ -2118,21 +2870,6 @@ MONITOR_PAGE_HTML = r"""<!doctype html>
           </div>
 
           <div id="monitorContent"></div>
-        </section>
-
-        <!-- SUB-TAB 2: AUFTRÄGE -->
-        <section id="panelOrders" class="hidden">
-          <div class="orders-toolbar" style="margin-bottom: 12px;">
-            <input id="orderSearch" type="text" class="search-input" placeholder="Auftrag suchen (Nummer, Titel, Kunde, Drucker, Material)…" />
-            <div class="filter-group">
-              <button type="button" class="filter-pill active" data-ofilter="all" id="ofAll">Alle</button>
-              <button type="button" class="filter-pill" data-ofilter="active" id="ofActive">Aktiv</button>
-              <button type="button" class="filter-pill" data-ofilter="open" id="ofOpen">Offen</button>
-              <button type="button" class="ctrl-btn" id="openGcodeBtn">📤 G-Code zuordnen</button>
-              <button type="button" class="ctrl-btn primary" id="openOrdersPopupBtn">Popup ↗</button>
-            </div>
-          </div>
-          <div id="ordersContent"></div>
         </section>
 
         <!-- SUB-TAB 3: KONFIGURATION -->
@@ -2165,6 +2902,23 @@ MONITOR_PAGE_HTML = r"""<!doctype html>
               <button id="cfgLogoutBtn" type="button" class="ctrl-btn danger hidden">Abmelden</button>
             </div>
           </form>
+
+          <div class="cfg-card" style="margin-top: 14px;">
+            <div class="cfg-head">
+              <div style="font-size:15px;font-weight:800;">Nach dem Slicen (Auftragsübergabe)</div>
+            </div>
+            <div style="font-size:12px;color:var(--muted);">
+              Geslicete Platten landen automatisch oben im Header unter <strong>Aufträge</strong> – dort einfach einen Auftrag anklicken und unten auf <strong>„An diesen Auftrag senden“</strong> klicken.
+            </div>
+            <div class="cfg-field">
+              <label for="cfgHandoffMode">Zusätzlicher Hinweis nach dem Slicen</label>
+              <select id="cfgHandoffMode">
+                <option value="notify_only">Dezenter 3D-Hinweis unten rechts (Empfohlen)</option>
+                <option value="off">Aus (komplett still · direkt über den ForgeBase-Tab senden)</option>
+                <option value="auto_popup">Separates Übergabefenster automatisch öffnen (alt)</option>
+              </select>
+            </div>
+          </div>
         </section>
       </div>
     </main>
@@ -2176,14 +2930,24 @@ MONITOR_PAGE_HTML = r"""<!doctype html>
       orders: "Aufträge",
       config: "Konfiguration"
     };
-    let activeTab = "monitor";
+    let activeTab = "orders";
     let monitorFilter = "all";
     let orderFilter = "all";
+    let selectedOrderId = null;
+    let inlineUploadBusy = false;
+    let capturedPlates = [];
+    let selectedPlateKeys = new Set();
+    let knownPlateKeys = new Set();
+    let lastSelectedOrderRendered = null;
     let state = {
       logged_in: false,
-      config: { server_url: "", username: "", monitor_only: true, auto_refresh_sec: 10 },
+      config: { server_url: "", username: "", monitor_only: true, auto_refresh_sec: 10, handoff_mode: "notify_only" },
       devices: [],
       orders: [],
+      captured: null,
+      captured_file: null,
+      captured_plates: [],
+      project_summary: null,
       updated_at: "",
       error: "",
       busy: false
@@ -2256,6 +3020,8 @@ MONITOR_PAGE_HTML = r"""<!doctype html>
 
       const logoutBtn = $("cfgLogoutBtn");
       logoutBtn.classList.toggle("hidden", !state.logged_in);
+
+      if ($("cfgHandoffMode")) $("cfgHandoffMode").value = state.config.handoff_mode || "notify_only";
     }
 
     function switchTab(next) {
@@ -2321,13 +3087,389 @@ MONITOR_PAGE_HTML = r"""<!doctype html>
       orca.postMessage({ type: activeTab === "orders" ? "refresh_orders" : "refresh" });
     });
 
-    $("openOrdersPopupBtn").addEventListener("click", () => {
-      if (window.orca) orca.postMessage({ type: "open_orders_popup" });
-    });
+    function fmtBytes(bytes) {
+      const b = Number(bytes || 0);
+      if (b < 1024) return b + " B";
+      if (b < 1024 * 1024) return (b / 1024).toFixed(1) + " KB";
+      return (b / (1024 * 1024)).toFixed(2) + " MB";
+    }
 
-    $("openGcodeBtn").addEventListener("click", () => {
-      if (window.orca) orca.postMessage({ type: "open_gcode_assign" });
-    });
+    function getSelectedPlatesInline() {
+      if (!Array.isArray(capturedPlates) || capturedPlates.length === 0) return [];
+      return capturedPlates.filter((p) => selectedPlateKeys.has(p.plate_key));
+    }
+
+    function getCurrentPrinterModel() {
+      if (state.captured && state.captured.printer_model) return String(state.captured.printer_model).trim();
+      if (state.captured_file && state.captured_file.meta && state.captured_file.meta.printer_model) {
+        return String(state.captured_file.meta.printer_model).trim();
+      }
+      return "";
+    }
+
+    function matchesSlicedPrinterInline(printers) {
+      const model = getCurrentPrinterModel().toLowerCase();
+      if (!model || !Array.isArray(printers) || printers.length === 0) return false;
+      return printers.some((p) => {
+        const pn = String(p || "").trim().toLowerCase();
+        return pn && (pn === model || pn.includes(model) || model.includes(pn));
+      });
+    }
+
+    function syncInlineFolderUi() {
+      const wantProj = Boolean($("hdrIncludeProjChk") && $("hdrIncludeProjChk").checked);
+      const isNew = $("inlineFolderSelect") && $("inlineFolderSelect").value === "__new__";
+      if ($("inlineFolderSelect")) $("inlineFolderSelect").disabled = !wantProj;
+      if ($("inlineNewFolderWrap")) $("inlineNewFolderWrap").classList.toggle("hidden", !wantProj || !isNew);
+    }
+
+    function syncInlineSendBar() {
+      const chosen = getSelectedPlatesInline();
+      const multi = chosen.length > 1;
+      const single = chosen.length === 1 ? chosen[0] : null;
+      const order = (state.orders || []).find((o) => o.id === selectedOrderId) || null;
+
+      if ($("inlineSingleRow")) {
+        $("inlineSingleRow").classList.toggle("hidden", !single);
+      }
+      if ($("inlineFilenameInput")) {
+        $("inlineFilenameInput").disabled = multi;
+        if (single && !$("inlineFilenameInput").matches(":focus") && !$("inlineFilenameInput").value) {
+          $("inlineFilenameInput").value = single.filename || "";
+        } else if (!single) {
+          $("inlineFilenameInput").value = "";
+        }
+      }
+      if ($("inlineReplaceWrap") && order) {
+        const mfgFiles = Array.isArray(order.manufacturing_files) ? order.manufacturing_files : [];
+        $("inlineReplaceWrap").classList.toggle("hidden", multi || mfgFiles.length === 0);
+      }
+
+      const targetInfo = $("inlineTargetInfo");
+      if (targetInfo) {
+        if (!state.logged_in) {
+          targetInfo.textContent = "Bitte zuerst unter Konfiguration bei ForgeBase anmelden.";
+        } else if (!order) {
+          targetInfo.textContent = "Klicke oben einen Auftrag an, um ihn auszuwählen.";
+        } else if (chosen.length === 0) {
+          targetInfo.innerHTML = `Ausgewählt: <strong>${order.order_number} — ${order.title}</strong> · Bitte zuerst in Orca slicen (oder oben G-Code wählen).`;
+        } else {
+          const plateTxt = chosen.length > 1 ? `${chosen.length} Platten` : (single.filename || "1 Platte");
+          targetInfo.innerHTML = `Ziel: <strong>${order.order_number} — ${order.title}</strong> · Bereit: ${plateTxt}`;
+        }
+      }
+
+      const sendBtn = $("inlineSendBtn");
+      if (sendBtn) {
+        if (inlineUploadBusy) {
+          sendBtn.disabled = true;
+          sendBtn.textContent = "Exportiere & sende…";
+        } else {
+          sendBtn.disabled = !state.logged_in || !order || chosen.length === 0;
+          sendBtn.textContent = chosen.length > 1
+            ? `⚡ ${chosen.length} Platten an diesen Auftrag senden`
+            : "⚡ An diesen Auftrag senden";
+        }
+      }
+      syncInlineFolderUi();
+    }
+
+    function populateInlineOrderOptions(order, forceReset) {
+      const orderKey = order ? String(order.id) : "";
+      if (!forceReset && orderKey === lastSelectedOrderRendered) {
+        syncInlineSendBar();
+        return;
+      }
+      lastSelectedOrderRendered = orderKey;
+
+      const posSel = $("inlinePosSelect");
+      if (posSel) {
+        posSel.innerHTML = "";
+        const printers = (order && Array.isArray(order.planned_printers)) ? order.planned_printers : [];
+        const optNone = document.createElement("option");
+        optNone.value = "";
+        optNone.textContent = printers.length > 0
+          ? `— Ohne bestimmte Position (Geplant: ${printers.join(", ")}) —`
+          : "— Ohne bestimmte Position —";
+        posSel.appendChild(optNone);
+        if (order && Array.isArray(order.positions)) {
+          order.positions.forEach((p, idx) => {
+            const opt = document.createElement("option");
+            opt.value = String(p.id || "");
+            const num = "Pos. " + String(idx + 1).padStart(2, "0");
+            const dev = String((p && p.device_name) || (order && order.device_name) || "").trim();
+            opt.textContent = `${num} · ${p.title || "Position"}${dev ? ` · ${dev}` : ""}`;
+            posSel.appendChild(opt);
+          });
+        }
+        posSel.value = "";
+      }
+
+      const fldSel = $("inlineFolderSelect");
+      if (fldSel) {
+        fldSel.innerHTML = "";
+        const optRoot = document.createElement("option");
+        optRoot.value = "";
+        optRoot.textContent = "— Allgemein / Unzugeordnet —";
+        fldSel.appendChild(optRoot);
+        const folders = (order && Array.isArray(order.model_folders)) ? order.model_folders : [];
+        folders.forEach((fld) => {
+          const opt = document.createElement("option");
+          opt.value = String(fld.id);
+          opt.textContent = `📁 ${fld.name || ("Ordner #" + fld.id)}`;
+          fldSel.appendChild(opt);
+        });
+        const optNew = document.createElement("option");
+        optNew.value = "__new__";
+        optNew.textContent = "+ Neuen Modell-Ordner anlegen…";
+        fldSel.appendChild(optNew);
+        fldSel.value = "";
+      }
+
+      const repSel = $("inlineReplaceSelect");
+      if (repSel) {
+        repSel.innerHTML = "";
+        const optNewFile = document.createElement("option");
+        optNewFile.value = "";
+        optNewFile.textContent = "— Als neue Fertigungsdatei anlegen (Rev. 1) —";
+        repSel.appendChild(optNewFile);
+        const mfgFiles = (order && Array.isArray(order.manufacturing_files)) ? order.manufacturing_files : [];
+        mfgFiles.forEach((mf) => {
+          const opt = document.createElement("option");
+          opt.value = String(mf.id);
+          const rev = Number(mf.revision || 1);
+          opt.textContent = `↻ ${mf.original_name} (Rev. ${rev} → ${rev + 1})`;
+          repSel.appendChild(opt);
+        });
+        repSel.value = "";
+      }
+      syncInlineSendBar();
+    }
+
+    function renderProjectHeader() {
+      const incoming = Array.isArray(state.captured_plates) ? state.captured_plates : [];
+      capturedPlates = incoming;
+      const curKeys = new Set(capturedPlates.map((p) => p.plate_key));
+      for (const k of Array.from(selectedPlateKeys)) {
+        if (!curKeys.has(k)) selectedPlateKeys.delete(k);
+      }
+      for (const p of capturedPlates) {
+        if (!knownPlateKeys.has(p.plate_key)) {
+          knownPlateKeys.add(p.plate_key);
+          selectedPlateKeys.add(p.plate_key);
+        }
+      }
+
+      const pillsEl = $("hdrMetaPills");
+      if (pillsEl) {
+        pillsEl.innerHTML = "";
+        const addPill = (txt, cls) => {
+          const s = el("span", "s-pill" + (cls ? (" " + cls) : ""), txt);
+          pillsEl.appendChild(s);
+        };
+        const totals = state.captured;
+        if (capturedPlates.length > 1 && totals) {
+          addPill(`${totals.plate_count} Platten (Gesamt)`, "ok");
+          if (totals.total_size) addPill(fmtBytes(totals.total_size));
+          if (totals.total_print_time) addPill("⏱ " + totals.total_print_time);
+          if (totals.total_weight_g) addPill("⚖ " + totals.total_weight_g + " g");
+          if (totals.printer_model) addPill(totals.printer_model);
+        } else if (capturedPlates.length === 1) {
+          const single = capturedPlates[0];
+          addPill("1 Platte · " + (single.filename || "druckjob.gcode"), "ok");
+          if (single.size) addPill(fmtBytes(single.size));
+          if (single.meta && single.meta.print_time) addPill("⏱ " + single.meta.print_time);
+          if (single.meta && single.meta.weight_g) addPill("⚖ " + single.meta.weight_g + " g");
+          if (single.meta && single.meta.printer_model) addPill(single.meta.printer_model);
+          if (single.sent_to) addPill("✓ " + single.sent_to, "ok");
+        } else {
+          addPill("Noch keine Platte geslicet", "warn");
+          pillsEl.appendChild(el("span", "", "Bitte in OrcaSlicer slicen oder rechts G-Code wählen."));
+        }
+      }
+
+      const platesBox = $("hdrPlatesBox");
+      const platesRows = $("hdrPlatesRows");
+      if (platesBox && platesRows) {
+        if (capturedPlates.length === 0) {
+          platesBox.classList.add("hidden");
+        } else {
+          platesBox.classList.remove("hidden");
+          const chosenCount = getSelectedPlatesInline().length;
+          $("hdrPlatesTitle").textContent = capturedPlates.length > 1
+            ? `Erfasste Druckplatten (${chosenCount}/${capturedPlates.length} ausgewählt)`
+            : "Erfasste Druckplatte";
+          platesRows.innerHTML = "";
+          capturedPlates.forEach((p) => {
+            const row = el("div", "hdr-plate-row");
+            const lbl = el("label", "hdr-plate-left");
+            const chk = document.createElement("input");
+            chk.type = "checkbox";
+            chk.checked = selectedPlateKeys.has(p.plate_key);
+            chk.addEventListener("change", () => {
+              if (chk.checked) selectedPlateKeys.add(p.plate_key);
+              else selectedPlateKeys.delete(p.plate_key);
+              renderProjectHeader();
+            });
+            lbl.appendChild(chk);
+            lbl.appendChild(el("span", "", p.plate_label || `Platte ${p.plate_index || "?"}`));
+            const fn = el("span", "hdr-plate-fname", p.filename || "");
+            fn.title = p.filename || "";
+            lbl.appendChild(fn);
+            row.appendChild(lbl);
+
+            const right = el("span", "hdr-plate-right");
+            const bits = [];
+            if (p.meta && p.meta.weight_g) bits.push(`${p.meta.weight_g} g`);
+            if (p.meta && p.meta.print_time) bits.push(p.meta.print_time);
+            if (p.sent_to) bits.push(`✓ ${p.sent_to}`);
+            right.appendChild(document.createTextNode(bits.join(" · ")));
+
+            const rm = el("button", "hdr-plate-rm", "×");
+            rm.type = "button";
+            rm.title = "Platte entfernen";
+            rm.addEventListener("click", () => {
+              selectedPlateKeys.delete(p.plate_key);
+              if (window.orca) orca.postMessage({ type: "remove_plate", plate_key: p.plate_key });
+            });
+            right.appendChild(rm);
+            row.appendChild(right);
+            platesRows.appendChild(row);
+          });
+        }
+      }
+
+      const proj = state.project_summary;
+      if ($("hdrProjStatus") && proj) {
+        $("hdrProjStatus").textContent = proj.label || "";
+        $("hdrProjStatus").style.color = !proj.available ? "var(--muted)" : (proj.dirty ? "var(--amber)" : "var(--green)");
+        if ($("hdrClearManualProjBtn")) {
+          $("hdrClearManualProjBtn").classList.toggle("hidden", proj.mode !== "manual");
+        }
+      }
+      syncInlineSendBar();
+    }
+
+    if ($("hdrManualGcodeInput")) {
+      $("hdrManualGcodeInput").addEventListener("change", (ev) => {
+        const f = ev.target.files && ev.target.files[0];
+        if (!f) return;
+        const reader = new FileReader();
+        reader.onload = () => {
+          const res = String(reader.result || "");
+          const b64 = res.includes(",") ? res.split(",", 2)[1] : "";
+          if (b64 && window.orca) {
+            orca.postMessage({ type: "set_manual_gcode", filename: f.name, content_b64: b64 });
+          }
+        };
+        reader.readAsDataURL(f);
+        ev.target.value = "";
+      });
+    }
+
+    if ($("hdrManualProjInput")) {
+      $("hdrManualProjInput").addEventListener("change", (ev) => {
+        const f = ev.target.files && ev.target.files[0];
+        if (!f) return;
+        const reader = new FileReader();
+        reader.onload = () => {
+          const res = String(reader.result || "");
+          const b64 = res.includes(",") ? res.split(",", 2)[1] : "";
+          if (b64 && window.orca) {
+            if ($("hdrIncludeProjChk")) $("hdrIncludeProjChk").checked = true;
+            orca.postMessage({ type: "set_manual_project_3mf", filename: f.name, content_b64: b64 });
+          }
+        };
+        reader.readAsDataURL(f);
+        ev.target.value = "";
+      });
+    }
+
+    if ($("hdrClearManualProjBtn")) {
+      $("hdrClearManualProjBtn").addEventListener("click", () => {
+        if (window.orca) orca.postMessage({ type: "clear_manual_project_3mf" });
+      });
+    }
+
+    if ($("hdrClearPlatesBtn")) {
+      $("hdrClearPlatesBtn").addEventListener("click", () => {
+        selectedPlateKeys.clear();
+        knownPlateKeys.clear();
+        if (window.orca) orca.postMessage({ type: "clear_plates" });
+      });
+    }
+
+    if ($("inlineFolderSelect")) $("inlineFolderSelect").addEventListener("change", syncInlineFolderUi);
+    if ($("hdrIncludeProjChk")) $("hdrIncludeProjChk").addEventListener("change", syncInlineFolderUi);
+
+    if ($("inlineSendBtn")) {
+      $("inlineSendBtn").addEventListener("click", () => {
+        if (inlineUploadBusy || !selectedOrderId || !window.orca) return;
+        const chosen = getSelectedPlatesInline();
+        const banner = $("inlineSendBanner");
+        const profBox = $("inlineProfileBox");
+        if (profBox) profBox.classList.add("hidden");
+        if (chosen.length === 0) {
+          if (banner) {
+            banner.textContent = "Bitte zuerst mindestens eine Platte slicen oder auswählen.";
+            banner.className = "banner err";
+          }
+          return;
+        }
+        const wantProj = Boolean($("hdrIncludeProjChk") && $("hdrIncludeProjChk").checked);
+        const rawFolder = wantProj && $("inlineFolderSelect") ? ($("inlineFolderSelect").value || "") : "";
+        const newFolderName = (wantProj && rawFolder === "__new__" && $("inlineNewFolderInput"))
+          ? ($("inlineNewFolderInput").value || "").trim()
+          : "";
+        if (wantProj && rawFolder === "__new__" && !newFolderName) {
+          if (banner) {
+            banner.textContent = "Bitte einen Namen für den neuen Modell-Ordner eingeben.";
+            banner.className = "banner err";
+          }
+          if ($("inlineNewFolderInput")) $("inlineNewFolderInput").focus();
+          return;
+        }
+        const folderId = (wantProj && rawFolder && rawFolder !== "__new__") ? rawFolder : "";
+        const replaceFileId = (chosen.length === 1 && $("inlineReplaceSelect")) ? ($("inlineReplaceSelect").value || "") : "";
+
+        inlineUploadBusy = true;
+        if (banner) {
+          banner.textContent = wantProj
+            ? "Erzeuge Projekt-.3mf & lade Fertigungspaket an ForgeBase hoch…"
+            : "Lade Fertigungsdaten an ForgeBase hoch…";
+          banner.className = "banner";
+        }
+        syncInlineSendBar();
+
+        orca.postMessage({
+          type: "upload_bundle",
+          order_id: selectedOrderId,
+          position_id: $("inlinePosSelect") ? ($("inlinePosSelect").value || "") : "",
+          folder_id: folderId,
+          new_folder_name: newFolderName,
+          replace_file_id: replaceFileId,
+          include_project: wantProj,
+          plate_keys: chosen.map((p) => p.plate_key),
+          filename: chosen.length === 1 && $("inlineFilenameInput") ? ($("inlineFilenameInput").value || "").trim() : "",
+          note: $("inlineNoteInput") ? ($("inlineNoteInput").value || "").trim() : ""
+        });
+      });
+    }
+
+    if ($("cfgHandoffMode")) {
+      $("cfgHandoffMode").addEventListener("change", () => {
+        const mode = $("cfgHandoffMode").value || "notify_only";
+        state.config.handoff_mode = mode;
+        if (window.orca) {
+          orca.postMessage({
+            type: "save_prefs",
+            monitor_only: Boolean(state.config.monitor_only),
+            auto_refresh_sec: Number($("autoRefreshSel").value || 0),
+            handoff_mode: mode
+          });
+        }
+      });
+    }
 
     ["cfgUrl", "cfgUser"].forEach((id) => {
       $(id).addEventListener("input", () => {
@@ -2560,25 +3702,45 @@ MONITOR_PAGE_HTML = r"""<!doctype html>
       wrap.innerHTML = "";
       if (!state.logged_in) {
         wrap.appendChild(el("div", "empty-box", "Bitte zuerst links unter Konfiguration bei ForgeBase anmelden."));
+        selectedOrderId = null;
+        populateInlineOrderOptions(null, false);
         return;
       }
       if (filtered.length === 0) {
         wrap.appendChild(el("div", "empty-box", "Keine passenden offenen/aktiven 3D-Druck-Aufträge gefunden."));
+        selectedOrderId = null;
+        populateInlineOrderOptions(null, false);
         return;
+      }
+      if (selectedOrderId !== null && !filtered.some((o) => o.id === selectedOrderId)) {
+        selectedOrderId = null;
       }
       const grid = el("div", "orders-grid");
       filtered.forEach((o) => {
-        const card = el("div", `o-card${o.status === "active" ? " active" : ""}`);
+        const isSel = o.id === selectedOrderId;
+        const card = el("div", `o-card${o.status === "active" ? " active" : ""}${isSel ? " selected" : ""}`);
+        card.addEventListener("click", () => {
+          selectedOrderId = o.id;
+          if ($("inlineSendBanner")) $("inlineSendBanner").classList.add("hidden");
+          if ($("inlineProfileBox")) $("inlineProfileBox").classList.add("hidden");
+          renderOrders();
+        });
         const head = el("div", "o-head");
         const left = el("div");
         left.appendChild(el("div", "o-num", o.order_number || `#${o.id}`));
         left.appendChild(el("div", "o-title", o.title || "Ohne Titel"));
         head.appendChild(left);
-        head.appendChild(el("span", `st-pill ${o.status === "active" ? "printing" : "ready"}`, o.status_label || o.status));
+        const rightBadges = el("div", "p-badges");
+        if (isSel) rightBadges.appendChild(el("span", "o-sel-badge", "✓ Ausgewählt"));
+        rightBadges.appendChild(el("span", `st-pill ${o.status === "active" ? "printing" : "ready"}`, o.status_label || o.status));
+        head.appendChild(rightBadges);
         card.appendChild(head);
 
-        const plannedTxt = o.device_name ? `🖨 Geplanter Drucker: ${o.device_name}` : "🖨 Geplanter Drucker: Nicht geplant";
-        card.appendChild(el("div", `o-printer${o.device_name ? "" : " unassigned"}`, plannedTxt));
+        const isMatch = matchesSlicedPrinterInline(o.planned_printers || []);
+        const plannedTxt = o.device_name
+          ? `${isMatch ? "✓ " : "🖨 "}Geplanter Drucker: ${o.device_name}`
+          : "🖨 Geplanter Drucker: Nicht geplant";
+        card.appendChild(el("div", `o-printer${!o.device_name ? " unassigned" : (isMatch ? " match" : "")}`, plannedTxt));
 
         const meta = el("div", "o-meta");
         if (o.customer_name) meta.appendChild(el("span", "", `Kunde: ${o.customer_name}`));
@@ -2591,6 +3753,9 @@ MONITOR_PAGE_HTML = r"""<!doctype html>
         grid.appendChild(card);
       });
       wrap.appendChild(grid);
+
+      const curOrder = filtered.find((o) => o.id === selectedOrderId) || null;
+      populateInlineOrderOptions(curOrder, false);
     }
 
     function applyState(msg) {
@@ -2621,6 +3786,32 @@ MONITOR_PAGE_HTML = r"""<!doctype html>
         scheduleAutoRefresh();
         return;
       }
+      if (msg.type === "gcode_state") {
+        inlineUploadBusy = Boolean(msg.busy);
+        if (msg.file !== undefined) state.captured_file = msg.file;
+        if (Array.isArray(msg.plates)) state.captured_plates = msg.plates;
+        if (msg.totals !== undefined) state.captured = msg.totals;
+        if (msg.project !== undefined) state.project_summary = msg.project;
+        renderProjectHeader();
+        const banner = $("inlineSendBanner");
+        const profBox = $("inlineProfileBox");
+        if (msg.error && banner) {
+          banner.textContent = msg.error;
+          banner.className = "banner err";
+        } else if (msg.notice && banner) {
+          banner.textContent = msg.notice;
+          banner.className = "banner ok";
+          if (msg.profile_label && profBox) {
+            profBox.textContent = "🏷 Profil-Steckbrief: " + msg.profile_label;
+            profBox.classList.remove("hidden");
+          }
+          if (msg.done && window.orca) {
+            orca.postMessage({ type: "refresh_orders" });
+          }
+        }
+        syncInlineSendBar();
+        return;
+      }
       if (msg.type === "orders_state") {
         if (msg.logged_in !== undefined && !msg.logged_in) state.orders = [];
         else if (Array.isArray(msg.orders)) state.orders = msg.orders;
@@ -2641,8 +3832,13 @@ MONITOR_PAGE_HTML = r"""<!doctype html>
       }
       state.error = msg.error || "";
       state.busy = Boolean(msg.busy);
+      state.captured = msg.captured || null;
+      state.captured_file = msg.captured_file || null;
+      state.captured_plates = Array.isArray(msg.captured_plates) ? msg.captured_plates : [];
+      state.project_summary = msg.project_summary || null;
       updateChrome();
       syncConfigUi();
+      renderProjectHeader();
       renderMonitor();
       renderOrders();
       scheduleAutoRefresh();
@@ -3388,6 +4584,31 @@ GCODE_ASSIGN_WINDOW_HTML = """<!doctype html>
     background: transparent; border: none; padding: 0 4px; color: #93c5fd;
     font-size: 11px; font-weight: 600; cursor: pointer; text-decoration: underline;
   }
+  .plates-box {
+    margin-top: 7px; padding: 6px 8px; border-radius: 9px;
+    background: rgba(15, 23, 42, 0.72); border: 1px solid var(--border);
+    display: flex; flex-direction: column; gap: 4px; max-height: 108px; overflow-y: auto;
+  }
+  .plates-head {
+    display: flex; align-items: center; justify-content: space-between; gap: 8px;
+    font-size: 10.5px; color: var(--muted); font-weight: 600;
+  }
+  .plate-row {
+    display: flex; align-items: center; justify-content: space-between; gap: 6px;
+    padding: 3px 6px; border-radius: 6px; background: rgba(30, 41, 59, 0.75);
+    font-size: 11px;
+  }
+  .plate-left {
+    display: inline-flex; align-items: center; gap: 6px; min-width: 0; cursor: pointer; margin: 0;
+    color: #e2e8f0; font-weight: 600;
+  }
+  .plate-left input[type="checkbox"] { width: auto; margin: 0; padding: 0; accent-color: #2563eb; }
+  .plate-name { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; max-width: 240px; font-family: ui-monospace, monospace; font-size: 10.5px; }
+  .plate-right { display: inline-flex; align-items: center; gap: 5px; flex-shrink: 0; font-size: 10px; color: var(--muted); font-family: ui-monospace, monospace; }
+  .plate-rm {
+    background: transparent; border: none; color: #94a3b8; cursor: pointer; padding: 0 4px; font-size: 12px; line-height: 1;
+  }
+  .plate-rm:hover { color: #fb7185; }
 </style>
 </head>
 <body>
@@ -3406,6 +4627,13 @@ GCODE_ASSIGN_WINDOW_HTML = """<!doctype html>
       </div>
     </div>
     <div id="fileMeta" class="meta">Lade Slicer-Infos…</div>
+    <div id="platesBox" class="plates-box hidden">
+      <div class="plates-head">
+        <span id="platesTitle">Erfasste Druckplatten</span>
+        <button id="clearPlatesBtn" type="button" class="link-btn">Alle verwerfen</button>
+      </div>
+      <div id="platesRows"></div>
+    </div>
     <div class="proj-bar">
       <label class="proj-check">
         <input id="includeProjectChk" type="checkbox" checked />
@@ -3472,8 +4700,15 @@ GCODE_ASSIGN_WINDOW_HTML = """<!doctype html>
   let busy = false;
   let currentPrinterModel = "";
   let hasCapturedFile = false;
+  let capturedPlates = [];
+  let selectedPlateKeys = new Set();
+  let knownPlateKeys = new Set();
 
   const fileMetaEl = document.getElementById("fileMeta");
+  const platesBox = document.getElementById("platesBox");
+  const platesTitle = document.getElementById("platesTitle");
+  const platesRows = document.getElementById("platesRows");
+  const clearPlatesBtn = document.getElementById("clearPlatesBtn");
   const projectStatusText = document.getElementById("projectStatusText");
   const includeProjectChk = document.getElementById("includeProjectChk");
   const clearManualProjBtn = document.getElementById("clearManualProjBtn");
@@ -3534,6 +4769,105 @@ GCODE_ASSIGN_WINDOW_HTML = """<!doctype html>
     clearManualProjBtn.addEventListener("click", () => {
       if (window.orca) orca.postMessage({ type: "clear_manual_project_3mf" });
     });
+  }
+
+  if (clearPlatesBtn) {
+    clearPlatesBtn.addEventListener("click", () => {
+      selectedPlateKeys.clear();
+      knownPlateKeys.clear();
+      if (window.orca) orca.postMessage({ type: "clear_plates" });
+    });
+  }
+
+  function getSelectedPlates() {
+    if (!Array.isArray(capturedPlates) || capturedPlates.length === 0) return [];
+    return capturedPlates.filter((p) => selectedPlateKeys.has(p.plate_key));
+  }
+
+  function syncMultiPlateUi() {
+    const chosen = getSelectedPlates();
+    const multi = chosen.length > 1;
+    if (filenameInput) {
+      filenameInput.disabled = multi;
+      if (multi) {
+        filenameInput.value = "";
+        filenameInput.placeholder = `Dateinamen der ${chosen.length} gewählten Platten werden verwendet`;
+      } else {
+        filenameInput.placeholder = "druckjob.gcode";
+        if (chosen.length === 1 && !filenameInput.value) {
+          filenameInput.value = chosen[0].filename || "";
+        }
+      }
+    }
+    if (replaceWrap && multi) {
+      replaceWrap.classList.add("hidden");
+      if (replaceSelect) replaceSelect.value = "";
+    }
+    if (!busy) {
+      sendBtn.textContent = multi
+        ? `${chosen.length} Platten an ForgeBase senden`
+        : "An ForgeBase senden";
+      sendBtn.disabled = !selectedOrderId || chosen.length === 0;
+    }
+  }
+
+  function renderPlatesList() {
+    if (!platesBox || !platesRows) return;
+    if (!Array.isArray(capturedPlates) || capturedPlates.length <= 1) {
+      platesBox.classList.add("hidden");
+      syncMultiPlateUi();
+      return;
+    }
+    platesBox.classList.remove("hidden");
+    const chosenCount = getSelectedPlates().length;
+    platesTitle.textContent = `Erfasste Druckplatten (${chosenCount}/${capturedPlates.length} ausgewählt)`;
+    platesRows.innerHTML = "";
+    capturedPlates.forEach((p) => {
+      const row = document.createElement("div");
+      row.className = "plate-row";
+      const lbl = document.createElement("label");
+      lbl.className = "plate-left";
+      const chk = document.createElement("input");
+      chk.type = "checkbox";
+      chk.checked = selectedPlateKeys.has(p.plate_key);
+      chk.addEventListener("change", () => {
+        if (chk.checked) selectedPlateKeys.add(p.plate_key);
+        else selectedPlateKeys.delete(p.plate_key);
+        renderPlatesList();
+      });
+      lbl.appendChild(chk);
+      const tag = document.createElement("span");
+      tag.textContent = p.plate_label || `Platte ${p.plate_index || "?"}`;
+      lbl.appendChild(tag);
+      const fn = document.createElement("span");
+      fn.className = "plate-name";
+      fn.title = p.filename || "";
+      fn.textContent = p.filename || "";
+      lbl.appendChild(fn);
+      row.appendChild(lbl);
+
+      const right = document.createElement("span");
+      right.className = "plate-right";
+      const bits = [];
+      if (p.meta && p.meta.weight_g) bits.push(`${p.meta.weight_g} g`);
+      if (p.meta && p.meta.print_time) bits.push(p.meta.print_time);
+      if (p.sent_to) bits.push(`✓ ${p.sent_to}`);
+      right.appendChild(document.createTextNode(bits.join(" · ")));
+
+      const rm = document.createElement("button");
+      rm.type = "button";
+      rm.className = "plate-rm";
+      rm.title = "Platte aus Liste entfernen";
+      rm.textContent = "×";
+      rm.addEventListener("click", () => {
+        selectedPlateKeys.delete(p.plate_key);
+        if (window.orca) orca.postMessage({ type: "remove_plate", plate_key: p.plate_key });
+      });
+      right.appendChild(rm);
+      row.appendChild(right);
+      platesRows.appendChild(row);
+    });
+    syncMultiPlateUi();
   }
 
   if (sliceBtn) {
@@ -3607,9 +4941,7 @@ GCODE_ASSIGN_WINDOW_HTML = """<!doctype html>
         opt.textContent = `${num} · ${p.title || "Position"}${devLabel}`;
         posSelect.appendChild(opt);
       });
-      if (order.positions.length === 1) {
-        posSelect.value = String(order.positions[0].id || "");
-      }
+      posSelect.value = "";
     }
 
     // 2. Ziel-Ordner (Modell / CAD Daten)
@@ -3730,7 +5062,9 @@ GCODE_ASSIGN_WINDOW_HTML = """<!doctype html>
     });
     const current = filtered.find((o) => o.id === selectedOrderId) || null;
     renderOrderDetails(current);
-    sendBtn.disabled = busy || !current || !hasCapturedFile;
+    const chosenCount = capturedPlates.length > 0 ? getSelectedPlates().length : (hasCapturedFile ? 1 : 0);
+    sendBtn.disabled = busy || !current || chosenCount === 0;
+    syncMultiPlateUi();
   }
 
   searchInput.addEventListener("input", renderOrders);
@@ -3766,15 +5100,24 @@ GCODE_ASSIGN_WINDOW_HTML = """<!doctype html>
       ? "Erzeuge temporäre Projekt-.3mf & lade Fertigungspaket an ForgeBase hoch…"
       : "Lade Fertigungsdatei an ForgeBase hoch…";
 
+    const chosenPlates = getSelectedPlates();
+    if (capturedPlates.length > 0 && chosenPlates.length === 0) {
+      busy = false;
+      statusMsg.className = "status-msg err";
+      statusMsg.textContent = "Bitte mindestens eine Druckplatte auswählen.";
+      syncMultiPlateUi();
+      return;
+    }
     orca.postMessage({
       type: "upload_bundle",
       order_id: selectedOrderId,
       position_id: posSelect.value || "",
       folder_id: folderId,
       new_folder_name: newFolderName,
-      replace_file_id: replaceFileId,
+      replace_file_id: chosenPlates.length > 1 ? "" : replaceFileId,
       include_project: wantProject,
-      filename: (filenameInput && filenameInput.value ? filenameInput.value : "").trim(),
+      plate_keys: chosenPlates.map((p) => p.plate_key),
+      filename: chosenPlates.length > 1 ? "" : (filenameInput && filenameInput.value ? filenameInput.value : "").trim(),
       note: (noteInput.value || "").trim()
     });
   });
@@ -3785,24 +5128,47 @@ GCODE_ASSIGN_WINDOW_HTML = """<!doctype html>
       if (msg.type === "gcode_state") {
         busy = Boolean(msg.busy);
         const f = msg.file || null;
-        hasCapturedFile = Boolean(f);
+        const incomingPlates = Array.isArray(msg.plates) ? msg.plates : (f ? [Object.assign({ plate_key: "plate_1", plate_index: 1, plate_label: "Platte 1" }, f)] : []);
+        const totals = msg.totals || null;
+        capturedPlates = incomingPlates;
+        const currentKeys = new Set(capturedPlates.map((p) => p.plate_key));
+        for (const k of Array.from(selectedPlateKeys)) {
+          if (!currentKeys.has(k)) selectedPlateKeys.delete(k);
+        }
+        for (const p of capturedPlates) {
+          if (!knownPlateKeys.has(p.plate_key)) {
+            knownPlateKeys.add(p.plate_key);
+            selectedPlateKeys.add(p.plate_key);
+          }
+        }
+        hasCapturedFile = capturedPlates.length > 0;
         fileMetaEl.innerHTML = "";
-        if (f) {
-          currentPrinterModel = String((f.meta && f.meta.printer_model) || "").trim();
+        if (hasCapturedFile) {
           const addPill = (txt, cls) => {
             const s = document.createElement("span");
             s.className = "pill" + (cls ? (" " + cls) : "");
             s.textContent = txt;
             fileMetaEl.appendChild(s);
           };
-          addPill(f.filename || "druckjob.gcode");
-          if (filenameInput && !filenameInput.value && f.filename) {
-            filenameInput.value = f.filename;
+          if (capturedPlates.length > 1 && totals) {
+            currentPrinterModel = String(totals.printer_model || (f && f.meta && f.meta.printer_model) || "").trim();
+            addPill(`${totals.plate_count} Platten (Gesamt)`, "ok");
+            if (totals.total_size) addPill(fmtSize(totals.total_size));
+            if (totals.total_print_time) addPill("⏱ " + totals.total_print_time);
+            if (totals.total_weight_g) addPill("⚖ " + totals.total_weight_g + " g");
+            if (currentPrinterModel) addPill(currentPrinterModel);
+          } else {
+            const single = capturedPlates[0] || f;
+            currentPrinterModel = String((single.meta && single.meta.printer_model) || "").trim();
+            addPill(single.filename || "druckjob.gcode");
+            if (filenameInput && !filenameInput.value && single.filename) {
+              filenameInput.value = single.filename;
+            }
+            addPill(fmtSize(single.size));
+            if (single.meta && single.meta.print_time) addPill("⏱ " + single.meta.print_time);
+            if (single.meta && single.meta.weight_g) addPill("⚖ " + single.meta.weight_g + " g");
+            if (single.meta && single.meta.printer_model) addPill(single.meta.printer_model);
           }
-          addPill(fmtSize(f.size));
-          if (f.meta && f.meta.print_time) addPill("⏱ " + f.meta.print_time);
-          if (f.meta && f.meta.weight_g) addPill("⚖ " + f.meta.weight_g + " g");
-          if (f.meta && f.meta.printer_model) addPill(f.meta.printer_model);
         } else {
           currentPrinterModel = "";
           const s = document.createElement("span");
@@ -3813,6 +5179,7 @@ GCODE_ASSIGN_WINDOW_HTML = """<!doctype html>
           hint.textContent = "Bitte zuerst in OrcaSlicer slicen oder oben rechts G-Code wählen.";
           fileMetaEl.appendChild(hint);
         }
+        renderPlatesList();
 
         if (sliceBtn) {
           sliceBtn.classList.toggle("hidden", hasCapturedFile || !msg.can_slice);
@@ -3835,8 +5202,7 @@ GCODE_ASSIGN_WINDOW_HTML = """<!doctype html>
         if (msg.error) {
           statusMsg.className = "status-msg err";
           statusMsg.textContent = msg.error;
-          sendBtn.textContent = "An ForgeBase senden";
-          sendBtn.disabled = !selectedOrderId || !hasCapturedFile;
+          syncMultiPlateUi();
         } else if (msg.notice) {
           statusMsg.className = "status-msg ok";
           statusMsg.textContent = msg.notice;
@@ -3854,8 +5220,7 @@ GCODE_ASSIGN_WINDOW_HTML = """<!doctype html>
             : (allOrders.length > 0
                 ? "Auftrag, Position & optional Ziel-Ordner wählen und an ForgeBase senden."
                 : "Keine offenen/aktiven Aufträge gefunden.");
-          sendBtn.textContent = "An ForgeBase senden";
-          sendBtn.disabled = !selectedOrderId || !hasCapturedFile;
+          syncMultiPlateUi();
         }
       }
     });
@@ -3866,6 +5231,7 @@ GCODE_ASSIGN_WINDOW_HTML = """<!doctype html>
 </body>
 </html>
 """
+
 
 
 class ForgeBasePage(orca.pages.PagesPluginCapabilityBase):
@@ -3915,6 +5281,7 @@ class ForgeBasePage(orca.pages.PagesPluginCapabilityBase):
             self._gcode_lock = threading.Lock()
             self._gcode_pending = []
             self._gcode_busy = False
+            self._handoff_gen = 0
 
     def _clear_session_caches(self, bump_epoch: bool = True, reset_settings_worker: bool = False):
         """Clear all cached ForgeBase data and invalidate any in-flight background workers."""
@@ -3953,29 +5320,172 @@ class ForgeBasePage(orca.pages.PagesPluginCapabilityBase):
         if hasattr(self, "_gcode_win"):
             self._gcode_win = None
 
-    def _try_open_pending_gcode_popup(self) -> bool:
-        """Open the G-Code assignment popup if a freshly sliced/uploaded G-Code is waiting (UI-thread safe)."""
+    def _resolve_captured_filename_on_ui_thread(self):
+        """Resolve real Orca project/object filenames on the UI thread for all captured plates."""
+        input_base = None
         with _CAPTURED_GCODE_LOCK:
-            has_pending = bool(_CAPTURED_GCODE and not _CAPTURED_GCODE.get("prompted"))
-            force_popup = bool(getattr(self, "_force_gcode_popup", False))
-        if not has_pending and not force_popup:
+            targets = list(_CAPTURED_PLATES) if _CAPTURED_PLATES else ([_CAPTURED_GCODE] if _CAPTURED_GCODE else [])
+            for item in targets:
+                if item and str(item.get("filename") or "").startswith("OrcaSlicer_"):
+                    if input_base is None:
+                        input_base = _extract_orca_input_base_name()
+                    if input_base:
+                        item["filename"] = _build_orca_formatted_filename(
+                            input_base,
+                            item.get("bytes") or b"",
+                            plate_index=item.get("plate_index"),
+                            plate_name=str(item.get("plate_name") or ""),
+                        )
+
+    def _push_slice_notification(self) -> bool:
+        """Show a non-blocking 3D-view notification with a clickable 'An ForgeBase Aufträge senden' link."""
+        ui = getattr(getattr(orca, "host", None), "ui", None)
+        push_fn = getattr(ui, "push_notification", None) if ui is not None else None
+        lvl_enum = getattr(ui, "NotificationLevel", None) if ui is not None else None
+        if not callable(push_fn) or lvl_enum is None:
             return False
-        cfg = self._read_cfg()
-        if not (cfg.get("server_url") and cfg.get("access_token")):
+
+        level = (
+            getattr(lvl_enum, "RegularNotificationLevel", None)
+            or getattr(lvl_enum, "InfoNotificationLevel", None)
+        )
+        if level is None:
             return False
+
+        totals = self._get_captured_totals_summary()
+        f = self._get_captured_file_summary()
+        if totals and totals.get("plate_count", 0) > 1:
+            details = []
+            if totals.get("total_weight_g"):
+                details.append(f"{totals['total_weight_g']} g")
+            if totals.get("total_print_time"):
+                details.append(str(totals["total_print_time"]))
+            suffix = f" ({' · '.join(details)})" if details else ""
+            text = f"ForgeBase: {totals['plate_count']} Platten geslicet{suffix}"
+        elif f:
+            meta = f.get("meta") or {}
+            details = []
+            if meta.get("weight_g"):
+                details.append(f"{meta['weight_g']} g")
+            if meta.get("print_time"):
+                details.append(str(meta["print_time"]))
+            fname = str(f.get("filename") or "Druckjob")
+            if len(fname) > 48:
+                fname = fname[:45] + "…"
+            suffix = f" ({' · '.join(details)})" if details else ""
+            text = f"ForgeBase: {fname}{suffix}"
+        else:
+            text = "ForgeBase: Platte geslicet."
+
+        def _on_click():
+            try:
+                self.open_gcode_assign_window()
+            except Exception:
+                pass
+            return True
+
         try:
-            opened = bool(self.open_gcode_assign_window())
-        except Exception:
-            opened = False
-        if opened:
-            self._force_gcode_popup = False
+            push_fn(
+                level,
+                text,
+                hyper_text="An ForgeBase senden",
+                on_click=_on_click,
+            )
+            return True
+        except TypeError:
+            try:
+                push_fn(level, text, "An ForgeBase senden", _on_click)
+                return True
+            except Exception as exc:
+                _GCODE_DIAG["last_handoff_action"] = f"notify_err:{exc}"
+                return False
+        except Exception as exc:
+            _GCODE_DIAG["last_handoff_action"] = f"notify_err:{exc}"
+            return False
+
+    def _resolve_handoff_mode(self, cfg: dict) -> str:
+        mode = str(cfg.get("handoff_mode") or "").strip().lower()
+        if mode in ("notify_only", "auto_popup", "off"):
+            return mode
+        return "notify_only"
+
+    def _schedule_slice_handoff(self, delay_sec: float = 0.0):
+        """Debounced trigger for slice handoff so multi-plate slicing batches into a single notification."""
+        self._ensure_state()
+        with _CAPTURED_GCODE_LOCK:
+            self._handoff_gen = int(getattr(self, "_handoff_gen", 0)) + 1
+            my_gen = self._handoff_gen
+
+        def _invoke():
             with _CAPTURED_GCODE_LOCK:
-                if _CAPTURED_GCODE:
-                    _CAPTURED_GCODE["prompted"] = True
-        return opened
+                if my_gen != getattr(self, "_handoff_gen", 0):
+                    return
+            call_after = getattr(getattr(orca, "host", None), "ui", None)
+            call_after_fn = getattr(call_after, "call_after", None) if call_after is not None else None
+            if callable(call_after_fn):
+                try:
+                    call_after_fn(self._handle_pending_slice_handoff)
+                    return
+                except Exception:
+                    pass
+            try:
+                self._handle_pending_slice_handoff()
+            except Exception as exc:
+                _GCODE_DIAG["last_handoff_action"] = f"handoff_err:{exc}"
+
+        if delay_sec > 0:
+            def _delayed():
+                time.sleep(delay_sec)
+                _invoke()
+            try:
+                threading.Thread(target=_delayed, daemon=True).start()
+                return
+            except Exception:
+                pass
+        _invoke()
+
+    def _handle_pending_slice_handoff(self) -> bool:
+        """Offer the freshly sliced plate(s) cleanly via 3D notification and/or floating mini-tile."""
+        with _CAPTURED_GCODE_LOCK:
+            pending_plates = [p for p in _CAPTURED_PLATES if not p.get("notified")]
+            if not pending_plates:
+                if not _CAPTURED_GCODE or _CAPTURED_GCODE.get("notified"):
+                    return False
+                _CAPTURED_GCODE["notified"] = True
+                _CAPTURED_GCODE["prompted"] = True
+            else:
+                for p in pending_plates:
+                    p["notified"] = True
+                    p["prompted"] = True
+
+        self._resolve_captured_filename_on_ui_thread()
+        cfg = self._read_cfg()
+        logged_in = bool(cfg.get("server_url") and cfg.get("access_token"))
+        if not logged_in:
+            _GCODE_DIAG["last_handoff_action"] = "skipped_logged_out"
+            return False
+
+        mode = self._resolve_handoff_mode(cfg)
+        actions = []
+        if mode == "auto_popup":
+            try:
+                if self.open_gcode_assign_window():
+                    actions.append("auto_popup")
+            except Exception:
+                pass
+        elif mode == "notify_only":
+            if self._push_slice_notification():
+                actions.append("notification")
+
+        _GCODE_DIAG["last_handoff_action"] = ",".join(actions) or f"silent:{mode}"
+        return bool(actions)
+
+    def _try_open_pending_gcode_popup(self) -> bool:
+        """Backward-compatible entry point delegating to the non-intrusive slice handoff."""
+        return self._handle_pending_slice_handoff()
 
     def _track_project_lifecycle_event(self, event, ctx=None):
-        """Track the active OrcaSlicer project .3mf path from project lifecycle events."""
+        """Track the active OrcaSlicer project .3mf path and currently selected plate from lifecycle events."""
         evt_enum = getattr(orca, "LifecycleEvent", None)
         if evt_enum is None:
             return
@@ -3984,6 +5494,52 @@ class ForgeBasePage(orca.pages.PagesPluginCapabilityBase):
         opened_proj = getattr(evt_enum, "ProjectOpened", None)
         after_save = getattr(evt_enum, "ProjectAfterSave", None)
         before_save = getattr(evt_enum, "ProjectBeforeSave", None)
+        plate_selected = getattr(evt_enum, "PlateSelected", None)
+        plate_created = getattr(evt_enum, "PlateCreated", None)
+        plate_renamed = getattr(evt_enum, "PlateRenamed", None)
+        plate_deleted = getattr(evt_enum, "PlateDeleted", None)
+
+        if event in (plate_selected, plate_created) and event is not None and ctx is not None:
+            raw_idx = None
+            for idx_attr in ("index", "plate_index", "partplate_index", "plate_id", "id"):
+                cand = getattr(ctx, idx_attr, None)
+                if isinstance(cand, int) and cand >= 0:
+                    raw_idx = cand if idx_attr in ("index", "plate_index", "partplate_index") else (cand - 1 if cand >= 1 else 0)
+                    break
+            raw_name = str(getattr(ctx, "name", "") or getattr(ctx, "plate_name", "") or "").strip()
+            if raw_idx is not None:
+                with _CAPTURED_GCODE_LOCK:
+                    _ACTIVE_PLATE_STATE["index"] = raw_idx + 1
+                    _ACTIVE_PLATE_STATE["name"] = raw_name
+                    _ACTIVE_PLATE_STATE["updated_mono"] = time.monotonic()
+            return
+
+        if event == plate_renamed and event is not None and ctx is not None:
+            raw_idx = getattr(ctx, "index", None)
+            raw_name = str(getattr(ctx, "name", "") or "").strip()
+            if isinstance(raw_idx, int) and raw_idx >= 0:
+                target_idx = raw_idx + 1
+                with _CAPTURED_GCODE_LOCK:
+                    if _ACTIVE_PLATE_STATE.get("index") == target_idx:
+                        _ACTIVE_PLATE_STATE["name"] = raw_name
+                    for p in _CAPTURED_PLATES:
+                        if int(p.get("plate_index") or 0) == target_idx:
+                            p["plate_name"] = raw_name
+                            p["plate_label"] = raw_name or f"Platte {target_idx}"
+            return
+
+        if event == plate_deleted and event is not None and ctx is not None:
+            raw_idx = getattr(ctx, "index", None)
+            if isinstance(raw_idx, int) and raw_idx >= 0:
+                del_idx = raw_idx + 1
+                global _CAPTURED_GCODE
+                with _CAPTURED_GCODE_LOCK:
+                    _CAPTURED_PLATES[:] = [p for p in _CAPTURED_PLATES if int(p.get("plate_index") or 0) != del_idx]
+                    _CAPTURED_GCODE = _CAPTURED_PLATES[-1] if _CAPTURED_PLATES else None
+                    if _ACTIVE_PLATE_STATE.get("index") == del_idx:
+                        _ACTIVE_PLATE_STATE["index"] = None
+                        _ACTIVE_PLATE_STATE["name"] = ""
+            return
 
         if event in (new_proj, closed_proj) and event is not None:
             with _CAPTURED_GCODE_LOCK:
@@ -3991,6 +5547,10 @@ class ForgeBasePage(orca.pages.PagesPluginCapabilityBase):
                 _ACTIVE_PROJECT_STATE["manual_bytes"] = None
                 _ACTIVE_PROJECT_STATE["manual_filename"] = ""
                 _ACTIVE_PROJECT_STATE["last_event"] = str(event)
+                _ACTIVE_PLATE_STATE["index"] = None
+                _ACTIVE_PLATE_STATE["name"] = ""
+                _ACTIVE_PLATE_STATE["updated_mono"] = 0.0
+            clear_captured_plates()
             return
 
         if event in (opened_proj, after_save, before_save) and event is not None:
@@ -4006,47 +5566,40 @@ class ForgeBasePage(orca.pages.PagesPluginCapabilityBase):
                         break
             if not found_path:
                 found_path = _get_orca_plater_project_path()
+            old_path = ""
             with _CAPTURED_GCODE_LOCK:
+                old_path = str(_ACTIVE_PROJECT_STATE.get("path") or "")
                 if found_path:
                     _ACTIVE_PROJECT_STATE["path"] = found_path
                 _ACTIVE_PROJECT_STATE["last_event"] = str(event)
+            if event == opened_proj and (not old_path or (found_path and found_path != old_path)):
+                with _CAPTURED_GCODE_LOCK:
+                    _ACTIVE_PLATE_STATE["index"] = None
+                    _ACTIVE_PLATE_STATE["name"] = ""
+                    _ACTIVE_PLATE_STATE["updated_mono"] = 0.0
+                clear_captured_plates()
 
     def on_lifecycle_event(self, event, ctx=None):
-        """Automatically open the ForgeBase export popup after slicing, export or upload finishes."""
+        """Trigger non-intrusive ForgeBase slice handoff once per slice/export."""
         self._ensure_state()
         _GCODE_DIAG["last_lifecycle_event"] = str(event)
         self._track_project_lifecycle_event(event, ctx)
-        _try_capture_gcode_from_lifecycle_ctx(ctx)
         evt_enum = getattr(orca, "LifecycleEvent", None)
         if evt_enum is None:
             return
-        upload_finished = getattr(evt_enum, "UploadFinished", None)
         finish_events = tuple(
             ev
             for ev in (
                 getattr(evt_enum, "GCodeExportFinished", None),
                 getattr(evt_enum, "SlicingJobComplete", None),
-                upload_finished,
+                getattr(evt_enum, "UploadFinished", None),
             )
             if ev is not None
         )
         if event not in finish_events:
             return
-        # Bei UploadFinished das Popup auf jeden Fall anbieten (auch wenn vorher schon geslict wurde)
-        if event == upload_finished:
-            with _CAPTURED_GCODE_LOCK:
-                if _CAPTURED_GCODE:
-                    _CAPTURED_GCODE["prompted"] = False
-            self._force_gcode_popup = True
-        call_after = getattr(getattr(orca, "host", None), "ui", None)
-        call_after_fn = getattr(call_after, "call_after", None) if call_after is not None else None
-        if callable(call_after_fn):
-            try:
-                call_after_fn(self._try_open_pending_gcode_popup)
-                return
-            except Exception:
-                pass
-        self._try_open_pending_gcode_popup()
+        _try_capture_gcode_from_lifecycle_ctx(ctx)
+        self._schedule_slice_handoff(delay_sec=0.0)
 
     def _read_cfg(self) -> dict:
         cfg = dict(DEFAULT_CONFIG)
@@ -4075,6 +5628,7 @@ class ForgeBasePage(orca.pages.PagesPluginCapabilityBase):
             "username": str(cfg.get("username") or ""),
             "monitor_only": bool(cfg.get("monitor_only", True)),
             "auto_refresh_sec": int(cfg.get("auto_refresh_sec") or 0),
+            "handoff_mode": self._resolve_handoff_mode(cfg),
         }
 
     def _sync_shared_summary(self, cfg: dict, devices: list | None = None):
@@ -4110,6 +5664,10 @@ class ForgeBasePage(orca.pages.PagesPluginCapabilityBase):
             "updated_at": "" if not logged_in else (self._cached_updated_at if updated_at is None else updated_at),
             "error": error,
             "busy": busy if logged_in else False,
+            "captured": self._get_captured_totals_summary(),
+            "captured_file": self._get_captured_file_summary(),
+            "captured_plates": self._get_captured_plates_summary(),
+            "project_summary": self._get_project_3mf_summary(),
         }
 
     def _push_monitor_state_safe(self, payload: dict | None = None):
@@ -4822,6 +6380,13 @@ class ForgeBasePage(orca.pages.PagesPluginCapabilityBase):
                 if self._settings_pending:
                     drained_settings = self._settings_pending.pop(-1)
                     self._settings_pending.clear()
+            drained_gcode = []
+            with self._gcode_lock:
+                if self._gcode_pending:
+                    drained_gcode = list(self._gcode_pending)
+                    self._gcode_pending.clear()
+            for gp in drained_gcode:
+                self._push_gcode_state(gp)
             if drained_settings is not None:
                 settings_payload = self._apply_settings_outcome(drained_settings)
                 if settings_payload is not None:
@@ -4834,7 +6399,8 @@ class ForgeBasePage(orca.pages.PagesPluginCapabilityBase):
                 monitor_payload = self._apply_worker_outcome(drained)
                 if monitor_payload is not None:
                     self.post_message(monitor_payload)
-            elif drained_orders is None and drained_settings is None and not still_busy:
+            elif drained_orders is None and drained_settings is None and not drained_gcode and not still_busy:
+                self._resolve_captured_filename_on_ui_thread()
                 self.post_message(self._build_state_payload(self._read_cfg(), busy=False))
             return
 
@@ -4863,6 +6429,19 @@ class ForgeBasePage(orca.pages.PagesPluginCapabilityBase):
             self.open_gcode_assign_window()
             return
 
+        if msg_type in (
+            "upload_bundle",
+            "upload_gcode",
+            "set_manual_gcode",
+            "set_manual_project_3mf",
+            "clear_manual_project_3mf",
+            "remove_plate",
+            "clear_plates",
+            "trigger_slice",
+        ):
+            self.handle_gcode_assign_message(data)
+            return
+
         if msg_type in ("save_settings", "logout"):
             self._on_settings_message(data)
             return
@@ -4886,12 +6465,15 @@ class ForgeBasePage(orca.pages.PagesPluginCapabilityBase):
             return
 
         if msg_type == "save_prefs":
-            self._write_cfg(
-                {
-                    "monitor_only": bool(data.get("monitor_only", True)),
-                    "auto_refresh_sec": int(data.get("auto_refresh_sec") or 0),
-                }
-            )
+            updates = {
+                "monitor_only": bool(data.get("monitor_only", True)),
+                "auto_refresh_sec": int(data.get("auto_refresh_sec") or 0),
+            }
+            if "handoff_mode" in data:
+                mode = str(data.get("handoff_mode") or "notify_only").strip().lower()
+                if mode in ("notify_only", "auto_popup", "off"):
+                    updates["handoff_mode"] = mode
+            self._write_cfg(updates)
 
 
     def open_gcode_assign_window(self):
@@ -4899,14 +6481,7 @@ class ForgeBasePage(orca.pages.PagesPluginCapabilityBase):
         self._ensure_state()
         # Auf dem UI-Thread den echten Projekt-/Modellnamen aus orca.host nachauflösen,
         # falls im Worker-Thread nur der Fallback-Name (OrcaSlicer_...) erzeugt werden konnte.
-        with _CAPTURED_GCODE_LOCK:
-            if _CAPTURED_GCODE and str(_CAPTURED_GCODE.get("filename") or "").startswith("OrcaSlicer_"):
-                input_base = _extract_orca_input_base_name()
-                if input_base:
-                    _CAPTURED_GCODE["filename"] = _build_orca_formatted_filename(
-                        input_base,
-                        _CAPTURED_GCODE.get("bytes") or b"",
-                    )
+        self._resolve_captured_filename_on_ui_thread()
         old = getattr(self, "_gcode_win", None)
         if old is not None:
             try:
@@ -4942,17 +6517,71 @@ class ForgeBasePage(orca.pages.PagesPluginCapabilityBase):
                     win.post(payload)
             except Exception:
                 pass
+        try:
+            self.post_message(payload)
+        except Exception:
+            pass
+
+    def _serialize_plate_summary(self, item: dict) -> dict:
+        return {
+            "plate_key": str(item.get("plate_key") or "plate_1"),
+            "plate_index": int(item.get("plate_index") or 1),
+            "plate_name": str(item.get("plate_name") or ""),
+            "plate_label": str(item.get("plate_label") or f"Platte {item.get('plate_index') or 1}"),
+            "filename": str(item.get("filename") or "druckjob.gcode"),
+            "size": int(item.get("size") or 0),
+            "meta": dict(item.get("meta") or {}),
+            "captured_at": str(item.get("captured_at") or ""),
+            "sent_to": str(item.get("sent_to") or ""),
+        }
 
     def _get_captured_file_summary(self) -> dict | None:
         with _CAPTURED_GCODE_LOCK:
-            if not _CAPTURED_GCODE:
+            target = _CAPTURED_GCODE or (_CAPTURED_PLATES[-1] if _CAPTURED_PLATES else None)
+            if not target:
                 return None
-            return {
-                "filename": _CAPTURED_GCODE["filename"],
-                "size": _CAPTURED_GCODE["size"],
-                "meta": dict(_CAPTURED_GCODE.get("meta") or {}),
-                "captured_at": _CAPTURED_GCODE.get("captured_at") or "",
-            }
+            return self._serialize_plate_summary(target)
+
+    def _get_captured_plates_summary(self) -> list[dict]:
+        with _CAPTURED_GCODE_LOCK:
+            if _CAPTURED_PLATES:
+                return [self._serialize_plate_summary(p) for p in _CAPTURED_PLATES]
+            if _CAPTURED_GCODE:
+                return [self._serialize_plate_summary(_CAPTURED_GCODE)]
+            return []
+
+    def _get_captured_totals_summary(self) -> dict | None:
+        plates = self._get_captured_plates_summary()
+        if not plates:
+            return None
+        total_size = sum(int(p.get("size") or 0) for p in plates)
+        total_weight = 0.0
+        total_sec = 0
+        printer_model = ""
+        for p in plates:
+            meta = p.get("meta") or {}
+            w = float(meta.get("weight_g_float") or 0.0)
+            if w <= 0 and meta.get("weight_g"):
+                try:
+                    w = float(str(meta["weight_g"]).replace(",", "."))
+                except ValueError:
+                    w = 0.0
+            total_weight += w
+            sec = int(meta.get("print_time_sec") or 0)
+            if sec <= 0 and meta.get("print_time"):
+                sec = parse_duration_text_to_seconds(str(meta["print_time"]))
+            total_sec += sec
+            if not printer_model and meta.get("printer_model"):
+                printer_model = str(meta["printer_model"])
+        return {
+            "plate_count": len(plates),
+            "total_size": total_size,
+            "total_weight_g": f"{total_weight:.2f}" if total_weight > 0 else "",
+            "total_weight_g_float": round(total_weight, 2),
+            "total_print_time_sec": total_sec,
+            "total_print_time": format_seconds_to_print_time(total_sec, include_seconds=(len(plates) == 1)),
+            "printer_model": printer_model,
+        }
 
     def _get_project_3mf_summary(self) -> dict:
         """Inspect available Projekt-.3mf source (call on UI thread when possible)."""
@@ -5066,57 +6695,97 @@ class ForgeBasePage(orca.pages.PagesPluginCapabilityBase):
         self,
         custom_sliced_filename: str = "",
         include_project_3mf: bool = True,
+        plate_keys: list[str] | None = None,
     ) -> dict:
         """
-        Validate that sliced output exists and stage both `sliced_file` and (optionally)
+        Validate that sliced output exists and stage one or more selected `sliced_files` plus (optionally)
         a copy of the prepared `project_file` (.3mf) inside a fresh temporary directory.
         Must run on the UI thread; never overwrites the user's open project path.
         """
         with _CAPTURED_GCODE_LOCK:
-            cap = dict(_CAPTURED_GCODE) if _CAPTURED_GCODE else None
+            if _CAPTURED_PLATES:
+                if plate_keys:
+                    wanted = set(str(k) for k in plate_keys)
+                    selected_caps = [dict(p) for p in _CAPTURED_PLATES if str(p.get("plate_key")) in wanted]
+                else:
+                    selected_caps = [dict(p) for p in _CAPTURED_PLATES]
+            elif _CAPTURED_GCODE:
+                selected_caps = [dict(_CAPTURED_GCODE)]
+            else:
+                selected_caps = []
             manual_proj_bytes = _ACTIVE_PROJECT_STATE.get("manual_bytes")
             manual_proj_name = str(_ACTIVE_PROJECT_STATE.get("manual_filename") or "").strip()
 
-        if not cap or not cap.get("bytes"):
+        selected_caps = [c for c in selected_caps if c and c.get("bytes")]
+        if not selected_caps:
             raise ForgeBaseApiError(
                 "Die aktuelle Platte ist noch nicht geslicet. Bitte zuerst in OrcaSlicer auf „Platte slicen“ klicken (oder oben eine .gcode / .gcode.3mf wählen)."
             )
 
-        sliced_bytes: bytes = cap["bytes"]
-        sliced_name = str(custom_sliced_filename or cap.get("filename") or "druckjob.gcode").strip()
-        sliced_name = os.path.basename(sliced_name) or "druckjob.gcode"
-        if not sliced_name.lower().endswith((".gcode", ".gco", ".bgcode", ".gcode.3mf")):
-            if sliced_name.lower().endswith(".3mf"):
-                sliced_name = sliced_name[:-4] + ".gcode.3mf"
-            else:
-                sliced_name += ".gcode"
-
-        if len(sliced_bytes) > MAX_BUNDLE_FILE_BYTES:
-            raise ForgeBaseApiError("Die geslicete Datei überschreitet das Limit von 250 MB.")
-
         tmp_dir = tempfile.mkdtemp(prefix="forgebase_bundle_")
-        sliced_path = ""
+        staged_plates: list[dict] = []
+        used_names: set[str] = set()
         project_path = ""
         project_name = ""
         project_source = "none"
 
         try:
-            safe_sliced_disk = re.sub(r"[^A-Za-z0-9._-]+", "_", sliced_name)[:120] or "druckjob.gcode"
-            sliced_path = os.path.join(tmp_dir, safe_sliced_disk)
-            with open(sliced_path, "wb") as fh:
-                fh.write(sliced_bytes)
+            for idx, cap in enumerate(selected_caps, start=1):
+                sliced_bytes: bytes = cap["bytes"]
+                if len(sliced_bytes) > MAX_BUNDLE_FILE_BYTES:
+                    raise ForgeBaseApiError("Eine geslicete Datei überschreitet das Limit von 250 MB.")
+
+                raw_name = (
+                    custom_sliced_filename
+                    if (len(selected_caps) == 1 and custom_sliced_filename)
+                    else str(cap.get("filename") or f"druckjob_Platte{idx}.gcode")
+                ).strip()
+                sliced_name = os.path.basename(raw_name) or f"druckjob_Platte{idx}.gcode"
+                if not sliced_name.lower().endswith((".gcode", ".gco", ".bgcode", ".gcode.3mf")):
+                    if sliced_name.lower().endswith(".3mf"):
+                        sliced_name = sliced_name[:-4] + ".gcode.3mf"
+                    else:
+                        sliced_name += ".gcode"
+
+                if sliced_name.lower() in used_names:
+                    stem, ext = (
+                        (sliced_name[:-10], ".gcode.3mf")
+                        if sliced_name.lower().endswith(".gcode.3mf")
+                        else os.path.splitext(sliced_name)
+                    )
+                    p_idx = int(cap.get("plate_index") or idx)
+                    sliced_name = f"{stem}_Platte{p_idx}{ext}"
+                used_names.add(sliced_name.lower())
+
+                safe_sliced_disk = re.sub(r"[^A-Za-z0-9._-]+", "_", sliced_name)[:115] or f"druckjob_{idx}.gcode"
+                disk_path = os.path.join(tmp_dir, f"{idx:02d}_{safe_sliced_disk}")
+                with open(disk_path, "wb") as fh:
+                    fh.write(sliced_bytes)
+
+                staged_plates.append(
+                    {
+                        "plate_key": str(cap.get("plate_key") or f"plate_{idx}"),
+                        "plate_index": int(cap.get("plate_index") or idx),
+                        "plate_name": str(cap.get("plate_name") or ""),
+                        "plate_label": str(cap.get("plate_label") or f"Platte {idx}"),
+                        "sliced_path": disk_path,
+                        "sliced_name": sliced_name,
+                    }
+                )
+
+            first_name = staged_plates[0]["sliced_name"]
+            first_bytes = selected_caps[0]["bytes"]
 
             if include_project_3mf:
                 base_stem = (
-                    sliced_name[:-10]
-                    if sliced_name.lower().endswith(".gcode.3mf")
-                    else os.path.splitext(sliced_name)[0]
+                    first_name[:-10]
+                    if first_name.lower().endswith(".gcode.3mf")
+                    else os.path.splitext(first_name)[0]
                 )
                 orca_base = _extract_orca_input_base_name()
                 default_proj_stem = re.sub(r"[^A-Za-z0-9._-]+", "_", (orca_base or base_stem or "projekt"))[:80] or "projekt"
                 candidate_proj_path = os.path.join(tmp_dir, f"{default_proj_stem}.3mf")
 
-                # 1. Manuell im Dialog ausgewählte Projekt-.3mf
                 if manual_proj_bytes:
                     proj_disk_name = re.sub(r"[^A-Za-z0-9._-]+", "_", os.path.basename(manual_proj_name or f"{default_proj_stem}.3mf"))[:120]
                     if not proj_disk_name.lower().endswith(".3mf"):
@@ -5128,7 +6797,6 @@ class ForgeBasePage(orca.pages.PagesPluginCapabilityBase):
                     project_name = os.path.basename(manual_proj_name or proj_disk_name)
                     project_source = "manual"
                 else:
-                    # 2. Native Projekt-Speicher-/Export-Kopie von OrcaSlicer (ohne Projektpfad zu überschreiben)
                     ok_native, native_info = _try_export_native_project_3mf_copy(candidate_proj_path)
                     _GCODE_DIAG["last_project_export_info"] = native_info
                     if ok_native:
@@ -5136,7 +6804,6 @@ class ForgeBasePage(orca.pages.PagesPluginCapabilityBase):
                         project_name = f"{orca_base or base_stem or 'projekt'}.3mf"
                         project_source = native_info
                     else:
-                        # 3. Kopie der aktuell geöffneten/gespeicherten Projekt-.3mf (inkl. Live-Settings-Merge bei dirty)
                         active_proj_path = _get_orca_plater_project_path()
                         if active_proj_path and os.path.isfile(active_proj_path):
                             dirty = _is_orca_project_dirty()
@@ -5149,14 +6816,12 @@ class ForgeBasePage(orca.pages.PagesPluginCapabilityBase):
                                     project_name = os.path.basename(active_proj_path)
                                     project_source = "saved_project_copy+live_cfg" if live_cfg else "saved_project_copy"
 
-                        # 4. Falls geslicete Datei selbst eine .gcode.3mf ist -> Projekt-.3mf ableiten
-                        if not project_path and sliced_name.lower().endswith(".gcode.3mf"):
-                            if _derive_project_3mf_from_sliced_3mf(sliced_bytes, candidate_proj_path):
+                        if not project_path and first_name.lower().endswith(".gcode.3mf"):
+                            if _derive_project_3mf_from_sliced_3mf(first_bytes, candidate_proj_path):
                                 project_path = candidate_proj_path
                                 project_name = f"{orca_base or base_stem or 'projekt'}.3mf"
                                 project_source = "derived_from_gcode_3mf"
 
-                        # 5. Fallback: Direkt aus orca.host.model() + orca.host.preset_bundle() erzeugen
                         if not project_path:
                             ok_host, host_info = _build_project_3mf_from_orca_host(candidate_proj_path)
                             _GCODE_DIAG["last_project_export_info"] = host_info
@@ -5171,8 +6836,9 @@ class ForgeBasePage(orca.pages.PagesPluginCapabilityBase):
 
             return {
                 "tmp_dir": tmp_dir,
-                "sliced_path": sliced_path,
-                "sliced_name": sliced_name,
+                "plates": staged_plates,
+                "sliced_path": staged_plates[0]["sliced_path"],
+                "sliced_name": staged_plates[0]["sliced_name"],
                 "project_path": project_path,
                 "project_name": project_name,
                 "project_source": project_source,
@@ -5260,6 +6926,8 @@ class ForgeBasePage(orca.pages.PagesPluginCapabilityBase):
             payload = {
                 "type": "gcode_state",
                 "file": self._get_captured_file_summary(),
+                "plates": self._get_captured_plates_summary(),
+                "totals": self._get_captured_totals_summary(),
                 "project": getattr(self, "_cached_project_summary", None),
                 "can_slice": bool(getattr(self, "_cached_can_slice", False)),
                 "diag": dict(_GCODE_DIAG),
@@ -5271,6 +6939,8 @@ class ForgeBasePage(orca.pages.PagesPluginCapabilityBase):
             payload = {
                 "type": "gcode_state",
                 "file": self._get_captured_file_summary(),
+                "plates": self._get_captured_plates_summary(),
+                "totals": self._get_captured_totals_summary(),
                 "project": getattr(self, "_cached_project_summary", None),
                 "can_slice": bool(getattr(self, "_cached_can_slice", False)),
                 "diag": dict(_GCODE_DIAG),
@@ -5294,67 +6964,128 @@ class ForgeBasePage(orca.pages.PagesPluginCapabilityBase):
         note: str = "",
     ):
         tmp_dir = str(staged.get("tmp_dir") or "")
-        sliced_path = str(staged.get("sliced_path") or "")
-        sliced_name = str(staged.get("sliced_name") or "druckjob.gcode")
+        staged_plates = list(staged.get("plates") or [])
+        if not staged_plates and staged.get("sliced_path"):
+            staged_plates = [{
+                "plate_key": "plate_1",
+                "plate_label": "Platte 1",
+                "sliced_path": str(staged.get("sliced_path") or ""),
+                "sliced_name": str(staged.get("sliced_name") or "druckjob.gcode"),
+            }]
         project_path = str(staged.get("project_path") or "")
         project_name = str(staged.get("project_name") or "")
+        cleanup_paths = [project_path] + [str(sp.get("sliced_path") or "") for sp in staged_plates]
         try:
-            if not sliced_path or not os.path.isfile(sliced_path):
-                raise ForgeBaseApiError("Temporäre geslicete Datei nicht gefunden.")
+            if not staged_plates:
+                raise ForgeBaseApiError("Keine temporäre geslicete Datei gefunden.")
 
-            with open(sliced_path, "rb") as fh:
-                sliced_bytes = fh.read()
-            upload_files: list[tuple[str, str, bytes]] = [
-                ("sliced_file", sliced_name, sliced_bytes)
-            ]
-
-            sent_project = False
+            proj_bytes = b""
             if project_path and os.path.isfile(project_path):
                 with open(project_path, "rb") as fh:
                     proj_bytes = fh.read()
-                if proj_bytes:
-                    upload_files.append(("project_file", project_name or "projekt.3mf", proj_bytes))
-                    sent_project = True
-
-            fields = {}
-            if position_id:
-                fields["position_id"] = position_id
-            if new_folder_name:
-                fields["new_folder_name"] = new_folder_name
-            elif folder_id:
-                fields["folder_id"] = folder_id
-            if replace_file_id:
-                fields["replace_file_id"] = replace_file_id
-            if note:
-                fields["note"] = note
 
             base = normalize_server_url(cfg.get("server_url") or "")
             token = str(cfg.get("access_token") or "")
-            res = http_multipart_bundle_upload(
-                f"{base}/api/orders/{int(order_id)}/manufacturing-bundle",
-                token=token,
-                files=upload_files,
-                fields=fields,
-                timeout=180.0,
-            )
 
-            rev = int(res.get("revision") or 1) if isinstance(res, dict) else 1
-            order_num = str(res.get("order_number") or f"#{order_id}") if isinstance(res, dict) else f"#{order_id}"
+            sent_project = False
+            linked_1_to_n = False
+            last_rev = 1
+            order_num = f"#{order_id}"
             profile_label = ""
-            if isinstance(res, dict):
-                profile_label = str(res.get("profile_label") or "").strip()
-                if not profile_label and isinstance(res.get("profile_signature"), dict):
-                    profile_label = str(res["profile_signature"].get("display_label") or "").strip()
+            resolved_folder_id = folder_id
+            resolved_project_file_id = ""
+            sent_plate_keys: list[str] = []
 
-            parts = [f"✓ An {order_num} gesendet (Rev. {rev})"]
+            for idx, sp in enumerate(staged_plates):
+                s_path = str(sp.get("sliced_path") or "")
+                s_name = str(sp.get("sliced_name") or f"druckjob_{idx + 1}.gcode")
+                if not s_path or not os.path.isfile(s_path):
+                    raise ForgeBaseApiError(f"Temporäre Datei für {sp.get('plate_label') or s_name} nicht gefunden.")
+
+                with open(s_path, "rb") as fh:
+                    sliced_bytes = fh.read()
+
+                upload_files: list[tuple[str, str, bytes]] = [
+                    ("sliced_file", s_name, sliced_bytes)
+                ]
+                if idx == 0 and proj_bytes:
+                    upload_files.append(("project_file", project_name or "projekt.3mf", proj_bytes))
+                    sent_project = True
+
+                fields = {}
+                if position_id:
+                    fields["position_id"] = position_id
+                if idx == 0 and new_folder_name:
+                    fields["new_folder_name"] = new_folder_name
+                elif resolved_folder_id:
+                    fields["folder_id"] = resolved_folder_id
+                # 1:N Multi-Plate-Verknüpfung: ab Platte 2 die von Platte 1 erhaltene project_file_id mitsenden
+                if idx > 0 and resolved_project_file_id:
+                    fields["project_file_id"] = resolved_project_file_id
+                    linked_1_to_n = True
+                if sp.get("plate_index"):
+                    fields["plate_index"] = str(int(sp["plate_index"]))
+                p_name_val = str(sp.get("plate_name") or sp.get("plate_label") or "").strip()
+                if p_name_val:
+                    fields["plate_name"] = p_name_val
+                if len(staged_plates) == 1 and replace_file_id:
+                    fields["replace_file_id"] = replace_file_id
+                if note:
+                    fields["note"] = (
+                        f"{sp.get('plate_label')}: {note}"
+                        if len(staged_plates) > 1 and sp.get("plate_label")
+                        else note
+                    )
+
+                res = http_multipart_bundle_upload(
+                    f"{base}/api/orders/{int(order_id)}/manufacturing-bundle",
+                    token=token,
+                    files=upload_files,
+                    fields=fields,
+                    timeout=180.0,
+                )
+
+                if isinstance(res, dict):
+                    last_rev = int(res.get("revision") or last_rev)
+                    order_num = str(res.get("order_number") or order_num)
+                    if res.get("folder_id") and not resolved_folder_id:
+                        resolved_folder_id = str(res.get("folder_id"))
+                    if not resolved_project_file_id:
+                        pf_id = res.get("project_file_id")
+                        if not pf_id and isinstance(res.get("project_file"), dict):
+                            pf_id = res["project_file"].get("id")
+                        if pf_id:
+                            resolved_project_file_id = str(pf_id).strip()
+                    p_lbl = str(res.get("profile_label") or "").strip()
+                    if not p_lbl and isinstance(res.get("profile_signature"), dict):
+                        p_lbl = str(res["profile_signature"].get("display_label") or "").strip()
+                    if p_lbl:
+                        profile_label = p_lbl
+
+                sent_plate_keys.append(str(sp.get("plate_key") or ""))
+
+            with _CAPTURED_GCODE_LOCK:
+                sent_set = set(sent_plate_keys)
+                for p in _CAPTURED_PLATES:
+                    if str(p.get("plate_key") or "") in sent_set:
+                        p["sent_to"] = order_num
+                if _CAPTURED_GCODE and (not sent_set or str(_CAPTURED_GCODE.get("plate_key") or "") in sent_set):
+                    _CAPTURED_GCODE["sent_to"] = order_num
+
+            if len(staged_plates) > 1:
+                parts = [f"✓ {len(staged_plates)} Platten an {order_num} gesendet"]
+            else:
+                parts = [f"✓ An {order_num} gesendet (Rev. {last_rev})"]
             if sent_project:
-                parts.append("Fertigungsdaten + Projekt-.3mf")
+                parts.append("Fertigungsdaten + Projekt-.3mf (1:N)" if linked_1_to_n else "Fertigungsdaten + Projekt-.3mf")
             if profile_label:
                 parts.append(f"Profil: {profile_label}")
 
             payload = {
                 "type": "gcode_state",
                 "file": self._get_captured_file_summary(),
+                "plates": self._get_captured_plates_summary(),
+                "totals": self._get_captured_totals_summary(),
                 "project": getattr(self, "_cached_project_summary", None),
                 "can_slice": bool(getattr(self, "_cached_can_slice", False)),
                 "busy": False,
@@ -5367,6 +7098,8 @@ class ForgeBasePage(orca.pages.PagesPluginCapabilityBase):
             payload = {
                 "type": "gcode_state",
                 "file": self._get_captured_file_summary(),
+                "plates": self._get_captured_plates_summary(),
+                "totals": self._get_captured_totals_summary(),
                 "project": getattr(self, "_cached_project_summary", None),
                 "can_slice": bool(getattr(self, "_cached_can_slice", False)),
                 "busy": False,
@@ -5374,8 +7107,7 @@ class ForgeBasePage(orca.pages.PagesPluginCapabilityBase):
                 "error": str(exc),
             }
         finally:
-            # Beide temporären Dateien sowie das Temp-Verzeichnis immer zuverlässig aufräumen
-            for p in (sliced_path, project_path):
+            for p in cleanup_paths:
                 if p and os.path.exists(p):
                     try:
                         os.remove(p)
@@ -5412,6 +7144,8 @@ class ForgeBasePage(orca.pages.PagesPluginCapabilityBase):
                     {
                         "type": "gcode_state",
                         "file": self._get_captured_file_summary(),
+                        "plates": self._get_captured_plates_summary(),
+                        "totals": self._get_captured_totals_summary(),
                         "project": self._cached_project_summary,
                         "can_slice": self._cached_can_slice,
                         "orders": [],
@@ -5428,6 +7162,8 @@ class ForgeBasePage(orca.pages.PagesPluginCapabilityBase):
                 {
                     "type": "gcode_state",
                     "file": self._get_captured_file_summary(),
+                    "plates": self._get_captured_plates_summary(),
+                    "totals": self._get_captured_totals_summary(),
                     "project": self._cached_project_summary,
                     "can_slice": self._cached_can_slice,
                     "orders": [],
@@ -5459,20 +7195,62 @@ class ForgeBasePage(orca.pages.PagesPluginCapabilityBase):
             )
             return
 
+        if msg_type == "remove_plate":
+            target_key = str(data.get("plate_key") or "").strip()
+            if target_key:
+                global _CAPTURED_GCODE
+                with _CAPTURED_GCODE_LOCK:
+                    _CAPTURED_PLATES[:] = [p for p in _CAPTURED_PLATES if str(p.get("plate_key") or "") != target_key]
+                    _CAPTURED_GCODE = _CAPTURED_PLATES[-1] if _CAPTURED_PLATES else None
+                self._push_gcode_state(
+                    {
+                        "type": "gcode_state",
+                        "file": self._get_captured_file_summary(),
+                        "plates": self._get_captured_plates_summary(),
+                        "totals": self._get_captured_totals_summary(),
+                        "project": self._get_project_3mf_summary(),
+                        "can_slice": self._can_trigger_orca_slice(),
+                        "diag": dict(_GCODE_DIAG),
+                        "busy": False,
+                        "error": "",
+                    }
+                )
+            return
+
+        if msg_type == "clear_plates":
+            clear_captured_plates()
+            self._push_gcode_state(
+                {
+                    "type": "gcode_state",
+                    "file": None,
+                    "plates": [],
+                    "totals": None,
+                    "project": self._get_project_3mf_summary(),
+                    "can_slice": self._can_trigger_orca_slice(),
+                    "diag": dict(_GCODE_DIAG),
+                    "busy": False,
+                    "error": "",
+                }
+            )
+            return
+
         if msg_type == "set_manual_gcode":
             b64 = str(data.get("content_b64") or "")
             fname = str(data.get("filename") or "druckjob.gcode")
             try:
                 raw_bytes = base64.b64decode(b64)
-                if store_captured_gcode_bytes(raw_bytes, fname):
+                if store_captured_gcode_bytes(raw_bytes, fname, manual=True):
                     with _CAPTURED_GCODE_LOCK:
                         if _CAPTURED_GCODE:
                             _CAPTURED_GCODE["prompted"] = True
+                            _CAPTURED_GCODE["notified"] = True
                     self._cached_project_summary = self._get_project_3mf_summary()
                     self._push_gcode_state(
                         {
                             "type": "gcode_state",
                             "file": self._get_captured_file_summary(),
+                            "plates": self._get_captured_plates_summary(),
+                            "totals": self._get_captured_totals_summary(),
                             "project": self._cached_project_summary,
                             "can_slice": self._can_trigger_orca_slice(),
                             "diag": dict(_GCODE_DIAG),
@@ -5558,6 +7336,8 @@ class ForgeBasePage(orca.pages.PagesPluginCapabilityBase):
             custom_filename = str(data.get("filename") or "").strip()
             note = str(data.get("note") or data.get("notes") or "").strip()
             include_project = bool(data.get("include_project", True))
+            raw_pkeys = data.get("plate_keys")
+            plate_keys = [str(k) for k in raw_pkeys if str(k).strip()] if isinstance(raw_pkeys, list) else None
             if not order_id:
                 return
             with self._gcode_lock:
@@ -5565,12 +7345,13 @@ class ForgeBasePage(orca.pages.PagesPluginCapabilityBase):
                     return
                 self._gcode_busy = True
 
-            # Auf dem UI-Thread prüfen & beide Dateien sicher temporär erzeugen (ohne Projektpfad zu ändern!)
+            # Auf dem UI-Thread prüfen & alle gewählten Dateien sicher temporär erzeugen (ohne Projektpfad zu ändern!)
             try:
                 self._cached_project_summary = self._get_project_3mf_summary()
                 staged = self._prepare_bundle_temp_files_on_ui_thread(
                     custom_sliced_filename=custom_filename,
                     include_project_3mf=include_project,
+                    plate_keys=plate_keys,
                 )
             except Exception as exc:
                 with self._gcode_lock:
@@ -5674,16 +7455,16 @@ class ForgeBaseStatusScript(orca.script.ScriptPluginCapabilityBase):
 
 
 class ForgeBaseSendGCodeScript(orca.script.ScriptPluginCapabilityBase):
-    """Manually open the G-Code -> ForgeBase Order assignment popup for the last sliced file."""
+    """Open the ForgeBase assignment window (accessible via Orca Speed Dial / Alt+1 shortcut)."""
 
     def get_name(self):
-        return "ForgeBase G-Code an Auftrag senden"
+        return "An ForgeBase senden"
 
     def execute(self):
         if _PAGE_INSTANCE is None:
             return orca.ExecutionResult.success("Bitte Plugin unter Plugins einmal neu laden.")
         _PAGE_INSTANCE.open_gcode_assign_window()
-        return orca.ExecutionResult.success("G-Code-Zuordnungsfenster geöffnet.")
+        return orca.ExecutionResult.success("ForgeBase-Übergabefenster geöffnet.")
 
 
 if hasattr(orca, "slicing") and hasattr(orca.slicing, "SlicingPipelineCapabilityBase"):
@@ -5702,8 +7483,23 @@ if hasattr(orca, "slicing") and hasattr(orca.slicing, "SlicingPipelineCapability
                 return orca.ExecutionResult.success()
             gcode_path = getattr(ctx, "gcode_path", None) or getattr(ctx, "gcom_path", None)
             output_name = str(getattr(ctx, "output_name", "") or "")
+            p_idx = None
+            for attr in ("plate_index", "plate_id", "partplate_index", "index"):
+                val = getattr(ctx, attr, None)
+                if isinstance(val, int) and val >= 0:
+                    p_idx = val + 1 if attr in ("plate_index", "partplate_index", "index") else (val if val >= 1 else 1)
+                    break
+            p_name = str(getattr(ctx, "plate_name", "") or "").strip()
             if gcode_path:
-                store_captured_gcode(str(gcode_path), output_name=output_name)
+                if store_captured_gcode(
+                    str(gcode_path),
+                    output_name=output_name,
+                    plate_index=p_idx,
+                    plate_name=p_name,
+                ):
+                    page_inst = _PAGE_INSTANCE
+                    if page_inst is not None:
+                        page_inst._schedule_slice_handoff(delay_sec=1.1)
             return orca.ExecutionResult.success()
 else:
     ForgeBaseGCodeAssignCapability = None
