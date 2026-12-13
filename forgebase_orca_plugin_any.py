@@ -6,7 +6,7 @@
 # name = "ForgeBase Integration"
 # description = "Integrierter ForgeBase Aufträge-Tab mit Projekt-Header & Direktversand, Multi-Plate-Erfassung (Batch & Einzelslicen) inkl. 1:N project_file_id-Verknüpfung, FDM-Überwachungsmonitor sowie kombinierter Export (G-Code + Projekt-.3mf)."
 # author = "redimmortal895"
-# version = "0.11.2"
+# version = "0.11.3"
 # ///
 
 import base64
@@ -434,7 +434,11 @@ def parse_gcode_quick_meta(raw_bytes: bytes) -> dict:
         if pn:
             meta["plate_name"] = pn[:60]
 
-    m_pid = re.search(r";\s*plate_(?:id|index|num)\s*[:=]\s*(\d+)", text, re.IGNORECASE)
+    m_pid = re.search(
+        r";\s*(?:plate_(?:id|index|num|number)|plate)\s*[:=]\s*(\d+)",
+        text,
+        re.IGNORECASE,
+    )
     if m_pid:
         try:
             idx_val = int(m_pid.group(1))
@@ -1408,6 +1412,29 @@ def clear_captured_plates():
         _CAPTURED_GCODE = None
 
 
+def _is_batch_temp_slot_zero(raw_source_path: str, temp_pid: str, temp_slot: int | None) -> bool:
+    """Return True if a '.PID.0.gcode' file has fresh sibling '.PID.1.gcode' (i.e. 'Slice all plates' batch)."""
+    if not raw_source_path or not temp_pid or temp_slot != 0:
+        return False
+    try:
+        parent = os.path.dirname(raw_source_path)
+        if not parent or not os.path.isdir(parent):
+            return False
+        base_mtime = os.path.getmtime(raw_source_path) if os.path.isfile(raw_source_path) else time.time()
+        for fname in os.listdir(parent):
+            pid2, slot2 = _parse_orca_temp_slot(fname)
+            if pid2 == temp_pid and slot2 is not None and slot2 >= 1:
+                fpath = os.path.join(parent, fname)
+                try:
+                    if abs(os.path.getmtime(fpath) - base_mtime) <= 30.0:
+                        return True
+                except OSError:
+                    continue
+    except OSError:
+        pass
+    return False
+
+
 def store_captured_gcode_bytes(
     raw_bytes: bytes,
     filename: str,
@@ -1417,14 +1444,16 @@ def store_captured_gcode_bytes(
     manual: bool = False,
     target_order_id: int | str | None = None,
 ) -> bool:
-    """Store G-code bytes into the multi-plate buffer with stable per-plate identity.
+    """Store G-code bytes into the multi-plate buffer with strict (order_scope, plate_index) identity.
 
     Guarantees:
-    - Each plate is uniquely identified by (order_scope, plate_key) using explicit plate_index /
-      plate_name / active Orca plate index / normalized base filename (without weight/time suffixes).
-    - Re-slicing or modifying a plate updates ONLY that plate in place and never deletes or
-      overwrites other plates (e.g. Plate 1 remains intact when Plate 2 is modified and re-sliced).
-    - No before/after duplicates are created for the same plate.
+    - Plate index is extracted FIRST from explicit caller args, G-code header metadata, or Orca temp/plate paths.
+    - Deduplication key is strictly (order_scope, f"plate_{plate_index}") whenever plate_index is known,
+      so Plate 1 and Plate 2 NEVER overwrite each other even when both share the same project base filename
+      (e.g. 'Orca_Head_131.9g_5h30m.gcode' vs 'Orca_Head_141.1g_5h48m.gcode').
+    - If plate_index is missing completely, falls back to the full filename (or content hash) instead of
+      stripping weight/time suffixes, preventing accidental collisions between different plates.
+    - Re-slicing a modified plate with the same plate_index updates ONLY that plate in place.
     """
     global _CAPTURED_GCODE, _CAPTURE_SEQ
     if not raw_bytes:
@@ -1436,7 +1465,7 @@ def store_captured_gcode_bytes(
     if temp_slot is None:
         temp_pid, temp_slot = _parse_orca_temp_slot(filename)
 
-    # Explicit plate index from non-temp filename (e.g. "Projekt_Platte2.gcode" -> 2)
+    # Explicit plate index from non-temp filename (e.g. "plate_2.gcode", "Projekt_Platte2.gcode" -> 2)
     explicit_name_idx = None
     if temp_slot is None:
         explicit_name_idx = _detect_plate_index_from_name(raw_source_path) or _detect_plate_index_from_name(filename)
@@ -1446,6 +1475,7 @@ def store_captured_gcode_bytes(
     now_mono = time.monotonic()
     host_plate_idx = _get_orca_selected_plate_index()
     order_scope = str(target_order_id).strip() if target_order_id not in (None, "") else ""
+    is_batch_slot0 = _is_batch_temp_slot_zero(raw_source_path, temp_pid, temp_slot)
 
     with _CAPTURED_GCODE_LOCK:
         scoped_plates = [p for p in _CAPTURED_PLATES if str(p.get("order_scope") or "") == order_scope]
@@ -1461,45 +1491,41 @@ def store_captured_gcode_bytes(
 
         active_idx = _ACTIVE_PLATE_STATE.get("index") or host_plate_idx
         active_name = str(_ACTIVE_PLATE_STATE.get("name") or "").strip()
-        active_updated = float(_ACTIVE_PLATE_STATE.get("updated_mono") or 0.0)
 
         resolved_idx: int
         resolved_name = str(plate_name or meta.get("plate_name") or "").strip()
 
-        # Pre-compute normalized base name candidate for fallback matching (only for non-temp filenames)
-        raw_norm_base = ""
-        if temp_slot is None:
-            raw_norm_base = _normalize_plate_base_name(filename or raw_source_path)
+        # Full filename (lowercased, NOT stripped of weight/time!) as safe fallback when plate_index is unknown
+        raw_full_name = os.path.basename(str(filename or raw_source_path or "").strip()).lower()
+        is_temp_raw_name = (
+            not raw_full_name
+            or raw_full_name.startswith(".")
+            or raw_full_name.startswith("orcaslicer.")
+            or ".upload." in raw_full_name
+            or temp_slot is not None
+        )
 
-        matched_by_name = None
-        if resolved_name:
-            rn_low = resolved_name.lower()
-            for existing in scoped_plates:
-                if str(existing.get("plate_name") or "").strip().lower() == rn_low:
-                    matched_by_name = existing
-                    break
-
-        matched_by_obj = None
-        if obj_sig:
-            for existing in scoped_plates:
-                if existing.get("obj_sig") and existing.get("obj_sig") == obj_sig:
-                    matched_by_obj = existing
-                    break
-
-        matched_by_base = None
-        if raw_norm_base:
-            for existing in scoped_plates:
-                if existing.get("norm_base") and existing.get("norm_base") == raw_norm_base:
-                    matched_by_base = existing
-                    break
-
+        # Resolve authoritative plate_index & plate_key
         if manual:
-            # Manual upload: update matching plate by normalized base name if already present, else append
-            if matched_by_base is not None:
-                resolved_idx = int(matched_by_base.get("plate_index") or 1)
-                plate_key = str(matched_by_base.get("plate_key"))
+            if explicit_name_idx is not None and int(explicit_name_idx) >= 1:
+                resolved_idx = int(explicit_name_idx)
+                plate_key = f"plate_{resolved_idx}"
+            elif gcode_idx is not None and int(gcode_idx) >= 1:
+                resolved_idx = int(gcode_idx)
+                plate_key = f"plate_{resolved_idx}"
+            elif raw_full_name and not is_temp_raw_name:
+                existing_same_file = next(
+                    (p for p in scoped_plates if str(p.get("plate_key") or "") == f"file::{raw_full_name}"),
+                    None,
+                )
+                if existing_same_file is not None:
+                    resolved_idx = int(existing_same_file.get("plate_index") or 1)
+                    plate_key = str(existing_same_file.get("plate_key"))
+                else:
+                    resolved_idx = max((int(p.get("plate_index") or 0) for p in scoped_plates), default=0) + 1
+                    plate_key = f"file::{raw_full_name}"
             else:
-                resolved_idx = (max((int(p.get("plate_index") or 0) for p in scoped_plates), default=0) + 1)
+                resolved_idx = max((int(p.get("plate_index") or 0) for p in scoped_plates), default=0) + 1
                 plate_key = f"manual_{_CAPTURE_SEQ + 1}"
         elif temp_slot is not None and temp_slot >= 1:
             # Multi-plate batch slice (e.g. '.45392.1.gcode' -> Plate 2):
@@ -1515,38 +1541,53 @@ def store_captured_gcode_bytes(
         elif explicit_name_idx is not None and int(explicit_name_idx) >= 1:
             resolved_idx = int(explicit_name_idx)
             plate_key = f"plate_{resolved_idx}"
+        elif is_batch_slot0:
+            # Batch slice slot 0 ('.PID.0.gcode' with sibling '.PID.1.gcode') is always Plate 1
+            resolved_idx = 1
+            plate_key = "plate_1"
+        elif active_idx is not None:
+            # Single-plate slice with known active plate in Orca -> always updates that plate in place
+            resolved_idx = int(active_idx)
+            plate_key = f"plate_{resolved_idx}"
+            if not resolved_name and active_name:
+                resolved_name = active_name
         else:
-            # Single-plate slice (Orca typically reuses '.PID.0.gcode' for whichever single plate is sliced).
-            # Priority:
-            # 1) Authoritative active plate index from Orca (PlateSelected / host plater):
-            #    Always updates that plate in place when modified & re-sliced — never creates a duplicate!
-            # 2) Explicit plate_name match
-            # 3) Exact real object-name signature match
-            # 4) Normalized base-filename match (ignoring weight/time suffixes)
-            # 5) Allocate next free plate index if existing plates have distinct object signatures
-            if active_idx is not None:
-                resolved_idx = int(active_idx)
-                plate_key = f"plate_{resolved_idx}"
-                if not resolved_name and active_name:
-                    resolved_name = active_name
-            elif matched_by_name is not None:
-                resolved_idx = int(matched_by_name.get("plate_index") or 1)
-                plate_key = str(matched_by_name.get("plate_key"))
-            elif matched_by_obj is not None:
-                resolved_idx = int(matched_by_obj.get("plate_index") or 1)
-                plate_key = str(matched_by_obj.get("plate_key"))
-            elif matched_by_base is not None:
-                resolved_idx = int(matched_by_base.get("plate_index") or 1)
-                plate_key = str(matched_by_base.get("plate_key"))
+            # Fallback when plate_index is completely unavailable:
+            # 1) Match by explicit non-empty plate_name
+            # 2) Match by full filename (preserving weight/time so Plate 1 and Plate 2 never collide!)
+            # 3) Match by exact real object-name signature
+            # 4) Otherwise allocate next plate index with unique file/hash fallback key
+            matched_existing = None
+            if resolved_name:
+                rn_low = resolved_name.lower()
+                matched_existing = next(
+                    (p for p in scoped_plates if str(p.get("plate_name") or "").strip().lower() == rn_low),
+                    None,
+                )
+            if matched_existing is None and raw_full_name and not is_temp_raw_name:
+                matched_existing = next(
+                    (
+                        p for p in scoped_plates
+                        if str(p.get("plate_key") or "") == f"file::{raw_full_name}"
+                        or str(p.get("filename") or "").strip().lower() == raw_full_name
+                    ),
+                    None,
+                )
+            if matched_existing is None and obj_sig:
+                matched_existing = next(
+                    (p for p in scoped_plates if p.get("obj_sig") and p.get("obj_sig") == obj_sig),
+                    None,
+                )
+
+            if matched_existing is not None:
+                resolved_idx = int(matched_existing.get("plate_index") or 1)
+                plate_key = str(matched_existing.get("plate_key"))
             else:
-                if not scoped_plates:
-                    resolved_idx = 1
-                elif obj_sig and any(p.get("obj_sig") for p in scoped_plates):
-                    # Existing plates have different real object names -> new plate!
-                    resolved_idx = max((int(p.get("plate_index") or 0) for p in scoped_plates), default=0) + 1
+                resolved_idx = max((int(p.get("plate_index") or 0) for p in scoped_plates), default=0) + 1
+                if raw_full_name and not is_temp_raw_name:
+                    plate_key = f"file::{raw_full_name}"
                 else:
-                    resolved_idx = 1
-                plate_key = f"plate_{resolved_idx}"
+                    plate_key = f"hash::{hash(fp) & 0xffffffff:08x}"
 
         clean_name = _resolve_clean_gcode_filename(
             filename,
@@ -1555,23 +1596,6 @@ def store_captured_gcode_bytes(
             plate_name=resolved_name,
         )
         norm_base = _normalize_plate_base_name(clean_name)
-
-        # Final safety check: if no active_idx and no explicit index were given, and clean_name's
-        # normalized base matches an existing plate in the same scope, update that plate in place.
-        if (
-            not manual
-            and temp_slot is None
-            and active_idx is None
-            and plate_index is None
-            and gcode_idx is None
-            and explicit_name_idx is None
-            and norm_base
-        ):
-            for existing in scoped_plates:
-                if existing.get("norm_base") == norm_base and existing.get("plate_key") != plate_key:
-                    resolved_idx = int(existing.get("plate_index") or resolved_idx)
-                    plate_key = str(existing.get("plate_key"))
-                    break
 
         _CAPTURE_SEQ += 1
         plate_label = resolved_name or f"Platte {resolved_idx}"
@@ -1645,8 +1669,64 @@ def store_captured_gcode(
         return False
 
 
+def _collect_batch_sibling_gcodes(anchor_path: str) -> list[tuple[str, int | None]]:
+    """Collect all fresh sibling G-code files written in the same 'Slice all plates' batch."""
+    if not anchor_path or not os.path.isfile(anchor_path):
+        return []
+    parent = os.path.dirname(anchor_path)
+    if not parent or not os.path.isdir(parent):
+        return [(anchor_path, None)]
+    base = os.path.basename(anchor_path)
+    pid, slot = _parse_orca_temp_slot(base)
+    try:
+        anchor_mtime = os.path.getmtime(anchor_path)
+    except OSError:
+        anchor_mtime = time.time()
+
+    siblings: list[tuple[int, str, int | None]] = []
+    if pid and slot is not None:
+        try:
+            for fname in os.listdir(parent):
+                p2, s2 = _parse_orca_temp_slot(fname)
+                if p2 == pid and s2 is not None:
+                    fpath = os.path.join(parent, fname)
+                    try:
+                        if os.path.isfile(fpath) and abs(os.path.getmtime(fpath) - anchor_mtime) <= 30.0:
+                            siblings.append((s2, fpath, s2 + 1))
+                    except OSError:
+                        continue
+        except OSError:
+            pass
+        if len(siblings) > 1:
+            siblings.sort(key=lambda x: x[0])
+            return [(fp, p_idx) for _, fp, p_idx in siblings]
+        return [(anchor_path, slot + 1 if slot >= 1 else None)]
+
+    m_pl = re.match(r"^(.*?(?:plate|platte)[_\s-]*)(\d+)(\.(?:gcode|gco|bgcode))$", base, re.IGNORECASE)
+    if m_pl:
+        prefix, _, ext = m_pl.group(1).lower(), m_pl.group(2), m_pl.group(3).lower()
+        try:
+            for fname in os.listdir(parent):
+                m2 = re.match(r"^(.*?(?:plate|platte)[_\s-]*)(\d+)(\.(?:gcode|gco|bgcode))$", fname, re.IGNORECASE)
+                if m2 and m2.group(1).lower() == prefix and m2.group(3).lower() == ext:
+                    fpath = os.path.join(parent, fname)
+                    try:
+                        if os.path.isfile(fpath) and abs(os.path.getmtime(fpath) - anchor_mtime) <= 30.0:
+                            idx2 = int(m2.group(2))
+                            siblings.append((idx2, fpath, idx2 if idx2 >= 1 else None))
+                    except OSError:
+                        continue
+        except OSError:
+            pass
+        if len(siblings) > 1:
+            siblings.sort(key=lambda x: x[0])
+            return [(fp, p_idx) for _, fp, p_idx in siblings]
+
+    return [(anchor_path, None)]
+
+
 def _try_capture_gcode_from_lifecycle_ctx(ctx) -> bool:
-    """Inspect LifecycleEventContext for a G-code path (including Orca's %TEMP% upload files)."""
+    """Inspect LifecycleEventContext for one or more G-code paths (including batch 'Slice all plates' files)."""
     if ctx is None:
         return False
     temp_dir = tempfile.gettempdir()
@@ -1658,6 +1738,23 @@ def _try_capture_gcode_from_lifecycle_ctx(ctx) -> bool:
             preferred_name = str(nv).strip()
             break
 
+    ctx_plate_idx = None
+    for idx_attr in ("plate_index", "plate_id", "partplate_index", "index"):
+        val = getattr(ctx, idx_attr, None)
+        if isinstance(val, int) and val >= 0:
+            ctx_plate_idx = val + 1 if idx_attr in ("plate_index", "partplate_index", "index") else (val if val >= 1 else 1)
+            break
+    ctx_plate_name = str(getattr(ctx, "plate_name", "") or "").strip()
+
+    # Collect multi-path attributes if Orca passes a list/tuple of sliced plate paths
+    raw_items: list[str] = []
+    for list_attr in ("paths", "gcode_paths", "files", "output_paths"):
+        lval = getattr(ctx, list_attr, None)
+        if isinstance(lval, (list, tuple)):
+            for item in lval:
+                if item and str(item).strip():
+                    raw_items.append(str(item).strip())
+
     for attr in ("path", "gcode_path", "file_path", "output_path", "name", "msg"):
         val = getattr(ctx, attr, None)
         if not val:
@@ -1666,17 +1763,37 @@ def _try_capture_gcode_from_lifecycle_ctx(ctx) -> bool:
         if not sval:
             continue
         info_parts.append(f"{attr}={sval[:80]}")
+        raw_items.append(sval)
+
+    captured_any = False
+    seen_files: set[str] = set()
+    for sval in raw_items:
         candidates = [sval]
         if not os.path.isabs(sval):
             candidates.append(os.path.join(temp_dir, sval))
         for cand in candidates:
-            if os.path.isfile(cand):
-                if store_captured_gcode(cand, output_name=preferred_name or cand):
-                    _GCODE_DIAG["last_ctx_info"] = "; ".join(info_parts)
-                    return True
+            if not os.path.isfile(cand):
+                continue
+            batch_files = _collect_batch_sibling_gcodes(cand)
+            is_multi_batch = len(batch_files) > 1
+            for fpath, sibling_idx in batch_files:
+                norm_p = os.path.normcase(os.path.abspath(fpath))
+                if norm_p in seen_files:
+                    continue
+                seen_files.add(norm_p)
+                use_idx = sibling_idx if is_multi_batch else (ctx_plate_idx or sibling_idx)
+                use_name = "" if is_multi_batch else (preferred_name or fpath)
+                if store_captured_gcode(
+                    fpath,
+                    output_name=use_name or fpath,
+                    plate_index=use_idx,
+                    plate_name="" if is_multi_batch else ctx_plate_name,
+                ):
+                    captured_any = True
+
     if info_parts:
         _GCODE_DIAG["last_ctx_info"] = "; ".join(info_parts)
-    return False
+    return captured_any
 
 
 def format_duration(seconds) -> str:
