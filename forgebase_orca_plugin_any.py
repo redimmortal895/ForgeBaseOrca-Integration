@@ -6,7 +6,7 @@
 # name = "ForgeBase Integration"
 # description = "Integrierter ForgeBase Aufträge-Tab mit Projekt-Header & Direktversand, Multi-Plate-Erfassung (Batch & Einzelslicen) inkl. 1:N project_file_id-Verknüpfung, FDM-Überwachungsmonitor sowie kombinierter Export (G-Code + Projekt-.3mf)."
 # author = "redimmortal895"
-# version = "0.11.3"
+# version = "0.11.4"
 # ///
 
 import base64
@@ -464,6 +464,11 @@ _ACTIVE_PROJECT_STATE: dict = {
     "manual_bytes": None,
     "manual_filename": "",
     "last_event": "",
+}
+_ACTIVE_TEMP_STATE: dict = {
+    "dir": "",
+    "anchor_path": "",
+    "pid": "",
 }
 _GCODE_DIAG = {
     "slicing_cap_registered": False,
@@ -1410,26 +1415,25 @@ def clear_captured_plates():
     with _CAPTURED_GCODE_LOCK:
         _CAPTURED_PLATES.clear()
         _CAPTURED_GCODE = None
+        _ACTIVE_TEMP_STATE["dir"] = ""
+        _ACTIVE_TEMP_STATE["anchor_path"] = ""
+        _ACTIVE_TEMP_STATE["pid"] = ""
 
 
 def _is_batch_temp_slot_zero(raw_source_path: str, temp_pid: str, temp_slot: int | None) -> bool:
-    """Return True if a '.PID.0.gcode' file has fresh sibling '.PID.1.gcode' (i.e. 'Slice all plates' batch)."""
+    """Return True if a '.PID.0.gcode' file has any sibling '.PID.1+.gcode' in the active Orca temp folder."""
     if not raw_source_path or not temp_pid or temp_slot != 0:
         return False
     try:
         parent = os.path.dirname(raw_source_path)
         if not parent or not os.path.isdir(parent):
             return False
-        base_mtime = os.path.getmtime(raw_source_path) if os.path.isfile(raw_source_path) else time.time()
         for fname in os.listdir(parent):
             pid2, slot2 = _parse_orca_temp_slot(fname)
             if pid2 == temp_pid and slot2 is not None and slot2 >= 1:
                 fpath = os.path.join(parent, fname)
-                try:
-                    if abs(os.path.getmtime(fpath) - base_mtime) <= 30.0:
-                        return True
-                except OSError:
-                    continue
+                if os.path.isfile(fpath):
+                    return True
     except OSError:
         pass
     return False
@@ -1633,6 +1637,20 @@ def store_captured_gcode_bytes(
                 break
         if not replaced:
             _CAPTURED_PLATES.append(entry)
+
+        # Strict anti-duplicate guard: when plate_key is an authoritative 'plate_N',
+        # remove any stale fallback entry (e.g. older file:: / hash::) in the same scope with the same plate_index
+        # so 'Platte 2 (ALT)' and 'Platte 2 (NEU)' can NEVER coexist!
+        if plate_key == f"plate_{resolved_idx}":
+            _CAPTURED_PLATES[:] = [
+                p for p in _CAPTURED_PLATES
+                if (
+                    p is entry
+                    or str(p.get("order_scope") or "") != order_scope
+                    or int(p.get("plate_index") or -1) != resolved_idx
+                )
+            ]
+
         _CAPTURED_PLATES.sort(key=lambda p: (int(p.get("plate_index") or 999), int(p.get("capture_id") or 0)))
 
         _CAPTURED_GCODE = entry
@@ -1669,8 +1687,30 @@ def store_captured_gcode(
         return False
 
 
+def _remember_orca_temp_path(gcode_path: str) -> None:
+    """Remember the active Orca temp directory so unchanged plates (plate_1.gcode, .PID.0.gcode, ...) stay synced."""
+    if not gcode_path:
+        return
+    parent = os.path.dirname(gcode_path)
+    if not parent or not os.path.isdir(parent):
+        return
+    base = os.path.basename(gcode_path)
+    pid, slot = _parse_orca_temp_slot(base)
+    is_plate_file = bool(re.match(r"^.*?(?:plate|platte)[_\s-]*\d+\.(?:gcode|gco|bgcode)$", base, re.IGNORECASE))
+    if (pid and slot is not None) or is_plate_file:
+        with _CAPTURED_GCODE_LOCK:
+            _ACTIVE_TEMP_STATE["dir"] = parent
+            _ACTIVE_TEMP_STATE["anchor_path"] = gcode_path
+            if pid:
+                _ACTIVE_TEMP_STATE["pid"] = pid
+
+
 def _collect_batch_sibling_gcodes(anchor_path: str) -> list[tuple[str, int | None]]:
-    """Collect all fresh sibling G-code files written in the same 'Slice all plates' batch."""
+    """Collect ALL plate G-code files in the active Orca temp directory (including older cached unchanged plates).
+
+    Deliberately does NOT drop older cached plates by mtime: when only Plate 2 is modified and re-sliced,
+    Orca keeps the cached Plate 1 temp file untouched on disk while rewriting only Plate 2.
+    """
     if not anchor_path or not os.path.isfile(anchor_path):
         return []
     parent = os.path.dirname(anchor_path)
@@ -1678,10 +1718,6 @@ def _collect_batch_sibling_gcodes(anchor_path: str) -> list[tuple[str, int | Non
         return [(anchor_path, None)]
     base = os.path.basename(anchor_path)
     pid, slot = _parse_orca_temp_slot(base)
-    try:
-        anchor_mtime = os.path.getmtime(anchor_path)
-    except OSError:
-        anchor_mtime = time.time()
 
     siblings: list[tuple[int, str, int | None]] = []
     if pid and slot is not None:
@@ -1690,11 +1726,8 @@ def _collect_batch_sibling_gcodes(anchor_path: str) -> list[tuple[str, int | Non
                 p2, s2 = _parse_orca_temp_slot(fname)
                 if p2 == pid and s2 is not None:
                     fpath = os.path.join(parent, fname)
-                    try:
-                        if os.path.isfile(fpath) and abs(os.path.getmtime(fpath) - anchor_mtime) <= 30.0:
-                            siblings.append((s2, fpath, s2 + 1))
-                    except OSError:
-                        continue
+                    if os.path.isfile(fpath):
+                        siblings.append((s2, fpath, s2 + 1))
         except OSError:
             pass
         if len(siblings) > 1:
@@ -1710,19 +1743,76 @@ def _collect_batch_sibling_gcodes(anchor_path: str) -> list[tuple[str, int | Non
                 m2 = re.match(r"^(.*?(?:plate|platte)[_\s-]*)(\d+)(\.(?:gcode|gco|bgcode))$", fname, re.IGNORECASE)
                 if m2 and m2.group(1).lower() == prefix and m2.group(3).lower() == ext:
                     fpath = os.path.join(parent, fname)
-                    try:
-                        if os.path.isfile(fpath) and abs(os.path.getmtime(fpath) - anchor_mtime) <= 30.0:
-                            idx2 = int(m2.group(2))
-                            siblings.append((idx2, fpath, idx2 if idx2 >= 1 else None))
-                    except OSError:
-                        continue
+                    if os.path.isfile(fpath):
+                        idx2 = int(m2.group(2))
+                        siblings.append((idx2, fpath, idx2 if idx2 >= 1 else None))
         except OSError:
             pass
-        if len(siblings) > 1:
+        if len(siblings) >= 1:
             siblings.sort(key=lambda x: x[0])
             return [(fp, p_idx) for _, fp, p_idx in siblings]
 
     return [(anchor_path, None)]
+
+
+def sync_captured_plates_from_temp_dir(
+    anchor_path: str = "",
+    output_name: str = "",
+    plate_index: int | None = None,
+    plate_name: str = "",
+) -> bool:
+    """Sync ALL plate_*.gcode / .PID.*.gcode files from the active Orca temp directory into the buffer.
+
+    Ensures unchanged cached plates (e.g. Plate 1) stay in the list whenever only Plate 2 is modified
+    and re-sliced, or when the user refreshes the ForgeBase tab.
+    """
+    effective_anchor = str(anchor_path or "").strip()
+    if effective_anchor and os.path.isfile(effective_anchor):
+        _remember_orca_temp_path(effective_anchor)
+    else:
+        with _CAPTURED_GCODE_LOCK:
+            saved_anchor = str(_ACTIVE_TEMP_STATE.get("anchor_path") or "").strip()
+            saved_dir = str(_ACTIVE_TEMP_STATE.get("dir") or "").strip()
+            saved_pid = str(_ACTIVE_TEMP_STATE.get("pid") or "").strip()
+        if saved_anchor and os.path.isfile(saved_anchor):
+            effective_anchor = saved_anchor
+        elif saved_dir and os.path.isdir(saved_dir):
+            # Pick any existing plate_*.gcode or .PID.*.gcode in saved_dir as anchor
+            try:
+                for fname in sorted(os.listdir(saved_dir)):
+                    fpath = os.path.join(saved_dir, fname)
+                    if not os.path.isfile(fpath):
+                        continue
+                    p2, s2 = _parse_orca_temp_slot(fname)
+                    if saved_pid and p2 == saved_pid and s2 is not None:
+                        effective_anchor = fpath
+                        break
+                    if re.match(r"^.*?(?:plate|platte)[_\s-]*\d+\.(?:gcode|gco|bgcode)$", fname, re.IGNORECASE):
+                        effective_anchor = fpath
+                        break
+            except OSError:
+                pass
+
+    if not effective_anchor or not os.path.isfile(effective_anchor):
+        return False
+
+    batch_files = _collect_batch_sibling_gcodes(effective_anchor)
+    is_multi = len(batch_files) > 1
+    anchor_norm = os.path.normcase(os.path.abspath(effective_anchor))
+    captured_any = False
+    for fpath, sibling_idx in batch_files:
+        is_anchor = os.path.normcase(os.path.abspath(fpath)) == anchor_norm
+        use_idx = sibling_idx if (is_multi or sibling_idx is not None) else (plate_index if is_anchor else None)
+        use_name = (output_name if (is_anchor and not is_multi) else "") or fpath
+        use_pname = plate_name if (is_anchor and not is_multi) else ""
+        if store_captured_gcode(
+            fpath,
+            output_name=use_name,
+            plate_index=use_idx,
+            plate_name=use_pname,
+        ):
+            captured_any = True
+    return captured_any
 
 
 def _try_capture_gcode_from_lifecycle_ctx(ctx) -> bool:
@@ -1774,6 +1864,7 @@ def _try_capture_gcode_from_lifecycle_ctx(ctx) -> bool:
         for cand in candidates:
             if not os.path.isfile(cand):
                 continue
+            _remember_orca_temp_path(cand)
             batch_files = _collect_batch_sibling_gcodes(cand)
             is_multi_batch = len(batch_files) > 1
             for fpath, sibling_idx in batch_files:
@@ -1781,7 +1872,7 @@ def _try_capture_gcode_from_lifecycle_ctx(ctx) -> bool:
                 if norm_p in seen_files:
                     continue
                 seen_files.add(norm_p)
-                use_idx = sibling_idx if is_multi_batch else (ctx_plate_idx or sibling_idx)
+                use_idx = sibling_idx if (is_multi_batch or sibling_idx is not None) else ctx_plate_idx
                 use_name = "" if is_multi_batch else (preferred_name or fpath)
                 if store_captured_gcode(
                     fpath,
@@ -6662,6 +6753,7 @@ class ForgeBasePage(orca.pages.PagesPluginCapabilityBase):
             return
 
         if msg_type == "refresh":
+            sync_captured_plates_from_temp_dir()
             cfg = self._read_cfg()
             token = str(cfg.get("access_token") or "").strip()
             raw_url = str(cfg.get("server_url") or "").strip()
@@ -6686,6 +6778,7 @@ class ForgeBasePage(orca.pages.PagesPluginCapabilityBase):
     def open_gcode_assign_window(self):
         """Open the native Orca popup to assign the freshly sliced G-Code to a ForgeBase order."""
         self._ensure_state()
+        sync_captured_plates_from_temp_dir()
         # Auf dem UI-Thread den echten Projekt-/Modellnamen aus orca.host nachauflösen,
         # falls im Worker-Thread nur der Fallback-Name (OrcaSlicer_...) erzeugt werden konnte.
         self._resolve_captured_filename_on_ui_thread()
@@ -7698,8 +7791,8 @@ if hasattr(orca, "slicing") and hasattr(orca.slicing, "SlicingPipelineCapability
                     break
             p_name = str(getattr(ctx, "plate_name", "") or "").strip()
             if gcode_path:
-                if store_captured_gcode(
-                    str(gcode_path),
+                if sync_captured_plates_from_temp_dir(
+                    anchor_path=str(gcode_path),
                     output_name=output_name,
                     plate_index=p_idx,
                     plate_name=p_name,
