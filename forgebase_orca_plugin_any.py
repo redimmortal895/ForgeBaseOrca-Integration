@@ -6,7 +6,7 @@
 # name = "ForgeBase Integration"
 # description = "Integrierter ForgeBase Aufträge-Tab mit Projekt-Header & Direktversand, Multi-Plate-Erfassung (Batch & Einzelslicen) inkl. 1:N project_file_id-Verknüpfung, FDM-Überwachungsmonitor sowie kombinierter Export (G-Code + Projekt-.3mf)."
 # author = "redimmortal895"
-# version = "0.11.1"
+# version = "0.11.2"
 # ///
 
 import base64
@@ -1178,7 +1178,11 @@ def _compute_gcode_fingerprint(raw_bytes: bytes) -> tuple:
 
 
 def _extract_gcode_plate_objects(raw_bytes: bytes) -> tuple[str, ...]:
-    """Extract sorted object/geometry signature from G-code to distinguish plates reliably."""
+    """Extract sorted real object names from G-code to distinguish plates reliably.
+
+    Deliberately avoids volatile slicing metrics (like layer count or max_z_height)
+    so modifying settings or scaling an object on the SAME plate never spawns a duplicate plate.
+    """
     if not raw_bytes:
         return ()
     text = _extract_gcode_meta_text(raw_bytes, window_bytes=524288)
@@ -1194,18 +1198,38 @@ def _extract_gcode_plate_objects(raw_bytes: bytes) -> tuple[str, ...]:
                 objs.append(nm)
     if objs:
         return tuple(sorted(set(objs)))
+    return ()
 
-    # Fallback structural signature when slicer/printer emits no EXCLUDE_OBJECT comments
-    struct_bits: list[str] = []
-    for pat, prefix in (
-        (r";\s*total layer number\s*[:=]\s*(\d+)", "layers"),
-        (r";\s*max_z_height\s*[:=]\s*([0-9]+(?:[.,][0-9]+)?)", "maxz"),
-        (r";\s*model_id\s*[:=]\s*([^\r\n]+)", "mid"),
-    ):
-        m = re.search(pat, text, re.IGNORECASE)
-        if m:
-            struct_bits.append(f"{prefix}:{m.group(1).strip()}")
-    return tuple(struct_bits)
+
+def _normalize_plate_base_name(raw_name: str) -> str:
+    """Normalize a G-code filename by stripping extensions and dynamic weight/time/layer suffixes."""
+    base = os.path.basename(str(raw_name or "").strip())
+    if not base:
+        return ""
+    low = base.lower()
+    for ext in (".gcode.3mf", ".gcode", ".gco", ".bgcode", ".3mf"):
+        if low.endswith(ext):
+            base = base[:-len(ext)]
+            break
+    # Strip trailing dynamic tokens like _111.09g, _5h8m, _1d2h3m, _45m12s, _0.2mm, _0.20mm
+    prev = None
+    cleaned = base.strip()
+    while cleaned != prev:
+        prev = cleaned
+        cleaned = re.sub(
+            r"[\s_-]+(?:"
+            r"\d+(?:[.,]\d+)?\s*g"
+            r"|\d+\s*d(?:\s*\d+\s*h)?(?:\s*\d+\s*m)?"
+            r"|\d+\s*h(?:\s*\d+\s*m)?(?:\s*\d+\s*s)?"
+            r"|\d+\s*m(?:\s*\d+\s*s)?"
+            r"|\d+\s*s"
+            r"|\d+(?:[.,]\d+)?\s*mm"
+            r")$",
+            "",
+            cleaned,
+            flags=re.IGNORECASE,
+        ).strip(" _-.")
+    return cleaned.lower()
 
 
 def _build_orca_formatted_filename(
@@ -1391,8 +1415,17 @@ def store_captured_gcode_bytes(
     plate_index: int | None = None,
     plate_name: str = "",
     manual: bool = False,
+    target_order_id: int | str | None = None,
 ) -> bool:
-    """Store G-code bytes into the multi-plate buffer, keeping plates across both batch and sequential single-plate slicing."""
+    """Store G-code bytes into the multi-plate buffer with stable per-plate identity.
+
+    Guarantees:
+    - Each plate is uniquely identified by (order_scope, plate_key) using explicit plate_index /
+      plate_name / active Orca plate index / normalized base filename (without weight/time suffixes).
+    - Re-slicing or modifying a plate updates ONLY that plate in place and never deletes or
+      overwrites other plates (e.g. Plate 1 remains intact when Plate 2 is modified and re-sliced).
+    - No before/after duplicates are created for the same plate.
+    """
     global _CAPTURED_GCODE, _CAPTURE_SEQ
     if not raw_bytes:
         return False
@@ -1403,16 +1436,23 @@ def store_captured_gcode_bytes(
     if temp_slot is None:
         temp_pid, temp_slot = _parse_orca_temp_slot(filename)
 
-    explicit_name_idx = _detect_plate_index_from_name(raw_source_path) or _detect_plate_index_from_name(filename)
+    # Explicit plate index from non-temp filename (e.g. "Projekt_Platte2.gcode" -> 2)
+    explicit_name_idx = None
+    if temp_slot is None:
+        explicit_name_idx = _detect_plate_index_from_name(raw_source_path) or _detect_plate_index_from_name(filename)
+
     gcode_idx = meta.get("plate_index")
     fp = _compute_gcode_fingerprint(raw_bytes)
     now_mono = time.monotonic()
     host_plate_idx = _get_orca_selected_plate_index()
+    order_scope = str(target_order_id).strip() if target_order_id not in (None, "") else ""
 
     with _CAPTURED_GCODE_LOCK:
-        # 1. Identical G-code bytes already captured -> NEVER duplicate into a second phantom plate!
+        scoped_plates = [p for p in _CAPTURED_PLATES if str(p.get("order_scope") or "") == order_scope]
+
+        # 1. Identical G-code bytes already captured in same scope -> NEVER duplicate!
         if not manual:
-            for existing in _CAPTURED_PLATES:
+            for existing in scoped_plates:
                 if existing.get("fingerprint") == fp:
                     existing["captured_mono"] = now_mono
                     _CAPTURED_GCODE = existing
@@ -1426,84 +1466,86 @@ def store_captured_gcode_bytes(
         resolved_idx: int
         resolved_name = str(plate_name or meta.get("plate_name") or "").strip()
 
+        # Pre-compute normalized base name candidate for fallback matching (only for non-temp filenames)
+        raw_norm_base = ""
+        if temp_slot is None:
+            raw_norm_base = _normalize_plate_base_name(filename or raw_source_path)
+
+        matched_by_name = None
+        if resolved_name:
+            rn_low = resolved_name.lower()
+            for existing in scoped_plates:
+                if str(existing.get("plate_name") or "").strip().lower() == rn_low:
+                    matched_by_name = existing
+                    break
+
+        matched_by_obj = None
+        if obj_sig:
+            for existing in scoped_plates:
+                if existing.get("obj_sig") and existing.get("obj_sig") == obj_sig:
+                    matched_by_obj = existing
+                    break
+
+        matched_by_base = None
+        if raw_norm_base:
+            for existing in scoped_plates:
+                if existing.get("norm_base") and existing.get("norm_base") == raw_norm_base:
+                    matched_by_base = existing
+                    break
+
         if manual:
-            resolved_idx = (max((int(p.get("plate_index") or 0) for p in _CAPTURED_PLATES), default=0) + 1)
-            plate_key = f"manual_{_CAPTURE_SEQ + 1}"
+            # Manual upload: update matching plate by normalized base name if already present, else append
+            if matched_by_base is not None:
+                resolved_idx = int(matched_by_base.get("plate_index") or 1)
+                plate_key = str(matched_by_base.get("plate_key"))
+            else:
+                resolved_idx = (max((int(p.get("plate_index") or 0) for p in scoped_plates), default=0) + 1)
+                plate_key = f"manual_{_CAPTURE_SEQ + 1}"
         elif temp_slot is not None and temp_slot >= 1:
-            # Multi-plate batch slice (e.g. .45392.1.gcode -> Plate 2):
-            # If slot 0 of the exact same batch was placed at another index (because Plate 2 was selected),
-            # restore that slot-0 entry to plate_1 so slot 1 never overwrites it.
-            if temp_pid:
-                for p in _CAPTURED_PLATES:
-                    if (
-                        p.get("temp_pid") == temp_pid
-                        and p.get("temp_slot") == 0
-                        and (now_mono - float(p.get("captured_mono") or 0.0)) < 120.0
-                        and p.get("plate_key") != "plate_1"
-                    ):
-                        # Remove any older plate_1 before moving this fresh batch slot 0 to plate_1
-                        _CAPTURED_PLATES[:] = [x for x in _CAPTURED_PLATES if x is p or x.get("plate_key") != "plate_1"]
-                        p["plate_index"] = 1
-                        p["plate_key"] = "plate_1"
-                        if not p.get("plate_name"):
-                            p["plate_label"] = "Platte 1"
-                        break
+            # Multi-plate batch slice (e.g. '.45392.1.gcode' -> Plate 2):
+            # Update ONLY plate_{temp_slot + 1} in place; NEVER delete or overwrite plate_1!
             resolved_idx = temp_slot + 1
             plate_key = f"plate_{resolved_idx}"
-        elif plate_index is not None and int(plate_index) >= 2:
+        elif plate_index is not None and int(plate_index) >= 1:
             resolved_idx = int(plate_index)
             plate_key = f"plate_{resolved_idx}"
-        elif gcode_idx is not None and int(gcode_idx) >= 2:
+        elif gcode_idx is not None and int(gcode_idx) >= 1:
             resolved_idx = int(gcode_idx)
             plate_key = f"plate_{resolved_idx}"
+        elif explicit_name_idx is not None and int(explicit_name_idx) >= 1:
+            resolved_idx = int(explicit_name_idx)
+            plate_key = f"plate_{resolved_idx}"
         else:
-            # Single-plate slice (Orca typically reuses '.PID.0.gcode' for whichever single plate is sliced!)
-            # Strategy:
-            # a) If PlateSelected tracked an active plate index, prefer that index (unless an already captured
-            #    plate at that index has different objects AND PlateSelected didn't fire since that capture).
-            # b) Otherwise match by G-code object signature (re-slicing same plate updates it in place;
-            #    slicing a different plate later appends it without deleting previous plates!).
-            matched_by_obj = None
-            if obj_sig:
-                for existing in _CAPTURED_PLATES:
-                    if existing.get("obj_sig") and existing.get("obj_sig") == obj_sig:
-                        matched_by_obj = existing
-                        break
-
+            # Single-plate slice (Orca typically reuses '.PID.0.gcode' for whichever single plate is sliced).
+            # Priority:
+            # 1) Authoritative active plate index from Orca (PlateSelected / host plater):
+            #    Always updates that plate in place when modified & re-sliced — never creates a duplicate!
+            # 2) Explicit plate_name match
+            # 3) Exact real object-name signature match
+            # 4) Normalized base-filename match (ignoring weight/time suffixes)
+            # 5) Allocate next free plate index if existing plates have distinct object signatures
             if active_idx is not None:
-                target_key = f"plate_{int(active_idx)}"
-                existing_at_active = next((p for p in _CAPTURED_PLATES if p.get("plate_key") == target_key), None)
-                if (
-                    existing_at_active is not None
-                    and obj_sig
-                    and existing_at_active.get("obj_sig")
-                    and existing_at_active.get("obj_sig") != obj_sig
-                    and active_updated <= float(existing_at_active.get("captured_mono") or 0.0)
-                ):
-                    # Different objects arrived on the same temp slot without a new PlateSelected event ->
-                    # don't overwrite the previous plate!
-                    if matched_by_obj is not None:
-                        resolved_idx = int(matched_by_obj.get("plate_index") or 1)
-                        plate_key = str(matched_by_obj.get("plate_key"))
-                    else:
-                        resolved_idx = max((int(p.get("plate_index") or 0) for p in _CAPTURED_PLATES), default=0) + 1
-                        plate_key = f"plate_{resolved_idx}"
-                else:
-                    resolved_idx = int(active_idx)
-                    plate_key = target_key
-                    if not resolved_name and active_name:
-                        resolved_name = active_name
+                resolved_idx = int(active_idx)
+                plate_key = f"plate_{resolved_idx}"
+                if not resolved_name and active_name:
+                    resolved_name = active_name
+            elif matched_by_name is not None:
+                resolved_idx = int(matched_by_name.get("plate_index") or 1)
+                plate_key = str(matched_by_name.get("plate_key"))
             elif matched_by_obj is not None:
                 resolved_idx = int(matched_by_obj.get("plate_index") or 1)
                 plate_key = str(matched_by_obj.get("plate_key"))
+            elif matched_by_base is not None:
+                resolved_idx = int(matched_by_base.get("plate_index") or 1)
+                plate_key = str(matched_by_base.get("plate_key"))
             else:
-                if not _CAPTURED_PLATES:
-                    resolved_idx = int(explicit_name_idx or plate_index or gcode_idx or 1)
-                elif obj_sig and any(p.get("obj_sig") for p in _CAPTURED_PLATES):
-                    # Existing plates have different object signatures -> new plate!
-                    resolved_idx = max((int(p.get("plate_index") or 0) for p in _CAPTURED_PLATES), default=0) + 1
+                if not scoped_plates:
+                    resolved_idx = 1
+                elif obj_sig and any(p.get("obj_sig") for p in scoped_plates):
+                    # Existing plates have different real object names -> new plate!
+                    resolved_idx = max((int(p.get("plate_index") or 0) for p in scoped_plates), default=0) + 1
                 else:
-                    resolved_idx = int(explicit_name_idx or plate_index or gcode_idx or 1)
+                    resolved_idx = 1
                 plate_key = f"plate_{resolved_idx}"
 
         clean_name = _resolve_clean_gcode_filename(
@@ -1512,15 +1554,35 @@ def store_captured_gcode_bytes(
             plate_index=resolved_idx,
             plate_name=resolved_name,
         )
+        norm_base = _normalize_plate_base_name(clean_name)
+
+        # Final safety check: if no active_idx and no explicit index were given, and clean_name's
+        # normalized base matches an existing plate in the same scope, update that plate in place.
+        if (
+            not manual
+            and temp_slot is None
+            and active_idx is None
+            and plate_index is None
+            and gcode_idx is None
+            and explicit_name_idx is None
+            and norm_base
+        ):
+            for existing in scoped_plates:
+                if existing.get("norm_base") == norm_base and existing.get("plate_key") != plate_key:
+                    resolved_idx = int(existing.get("plate_index") or resolved_idx)
+                    plate_key = str(existing.get("plate_key"))
+                    break
 
         _CAPTURE_SEQ += 1
         plate_label = resolved_name or f"Platte {resolved_idx}"
         entry = {
             "capture_id": _CAPTURE_SEQ,
+            "order_scope": order_scope,
             "plate_key": plate_key,
             "plate_index": resolved_idx,
             "plate_name": resolved_name,
             "plate_label": plate_label,
+            "norm_base": norm_base,
             "obj_sig": obj_sig,
             "temp_pid": temp_pid,
             "temp_slot": temp_slot,
@@ -1538,7 +1600,10 @@ def store_captured_gcode_bytes(
 
         replaced = False
         for i, existing in enumerate(_CAPTURED_PLATES):
-            if existing.get("plate_key") == plate_key:
+            if (
+                str(existing.get("order_scope") or "") == order_scope
+                and existing.get("plate_key") == plate_key
+            ):
                 _CAPTURED_PLATES[i] = entry
                 replaced = True
                 break
@@ -3267,13 +3332,38 @@ MONITOR_PAGE_HTML = r"""<!doctype html>
           const s = el("span", "s-pill" + (cls ? (" " + cls) : ""), txt);
           pillsEl.appendChild(s);
         };
-        const totals = state.captured;
-        if (capturedPlates.length > 1 && totals) {
-          addPill(`${totals.plate_count} Platten (Gesamt)`, "ok");
-          if (totals.total_size) addPill(fmtBytes(totals.total_size));
-          if (totals.total_print_time) addPill("⏱ " + totals.total_print_time);
-          if (totals.total_weight_g) addPill("⚖ " + totals.total_weight_g + " g");
-          if (totals.printer_model) addPill(totals.printer_model);
+        const fmtSec = (sec) => {
+          sec = Math.max(0, Math.round(sec || 0));
+          if (!sec) return "";
+          const d = Math.floor(sec / 86400);
+          const h = Math.floor((sec % 86400) / 3600);
+          const m = Math.floor((sec % 3600) / 60);
+          const parts = [];
+          if (d) parts.push(`${d}d`);
+          if (h) parts.push(`${h}h`);
+          if (m || (!d && !h)) parts.push(`${m}m`);
+          return parts.join(" ");
+        };
+        if (capturedPlates.length > 1) {
+          let totalSize = 0;
+          let totalWeight = 0;
+          let totalSec = 0;
+          let printerModel = "";
+          for (const p of capturedPlates) {
+            totalSize += Number(p.size || 0);
+            const m = p.meta || {};
+            const w = Number(m.weight_g_float || parseFloat(String(m.weight_g || "0").replace(",", ".")) || 0);
+            if (!Number.isNaN(w) && w > 0) totalWeight += w;
+            const s = Number(m.print_time_sec || 0);
+            if (!Number.isNaN(s) && s > 0) totalSec += s;
+            if (!printerModel && m.printer_model) printerModel = String(m.printer_model);
+          }
+          addPill(`${capturedPlates.length} Platten (Gesamt)`, "ok");
+          if (totalSize > 0) addPill(fmtBytes(totalSize));
+          const totalTimeStr = fmtSec(totalSec) || (state.captured && state.captured.total_print_time) || "";
+          if (totalTimeStr) addPill("⏱ " + totalTimeStr);
+          if (totalWeight > 0) addPill("⚖ " + totalWeight.toFixed(2) + " g");
+          if (printerModel) addPill(printerModel);
         } else if (capturedPlates.length === 1) {
           const single = capturedPlates[0];
           addPill("1 Platte · " + (single.filename || "druckjob.gcode"), "ok");
