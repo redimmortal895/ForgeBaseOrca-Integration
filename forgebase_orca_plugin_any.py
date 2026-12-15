@@ -2288,6 +2288,11 @@ def build_order_card_view(order: dict, device_by_id: dict[int, dict] | None = No
         "positions": enriched_positions,
         "model_folders": model_folders,
         "manufacturing_files": manufacturing_files,
+        "orca_upload_target": (
+            "production_plates"
+            if str(order.get("orca_upload_target") or "").strip().lower() == "production_plates"
+            else "single_slices"
+        ),
         "device_name": ", ".join(planned_printers),
         "planned_printers": planned_printers,
         "material_label": material_label,
@@ -3088,6 +3093,13 @@ MONITOR_PAGE_HTML = r"""<!doctype html>
           <div id="sendDockCard" class="send-dock-card">
             <div class="send-grid">
               <div class="send-field">
+                <label for="inlineUploadTargetSelect">Ziel in ForgeBase</label>
+                <select id="inlineUploadTargetSelect">
+                  <option value="single_slices">Einzel-Slices (1-Stück-Kalkulation)</option>
+                  <option value="production_plates">Fertigungsplatten (finale Druckplatte)</option>
+                </select>
+              </div>
+              <div class="send-field">
                 <label for="inlinePosSelect">Position im Auftrag</label>
                 <select id="inlinePosSelect"></select>
               </div>
@@ -3100,6 +3112,7 @@ MONITOR_PAGE_HTML = r"""<!doctype html>
                 <input id="inlineNoteInput" type="text" placeholder="z. B. Platte 1, 0.2mm PLA…" />
               </div>
             </div>
+            <div id="inlineTargetOverrideHint" class="banner hidden" style="margin-top:6px;"></div>
 
             <div id="inlineNewFolderWrap" class="send-field hidden">
               <label for="inlineNewFolderInput">Neuer Modell-Ordner (wird direkt angelegt)</label>
@@ -3108,7 +3121,7 @@ MONITOR_PAGE_HTML = r"""<!doctype html>
 
             <div id="inlineSingleRow" class="send-grid hidden">
               <div class="send-field">
-                <label for="inlineFilenameInput">Dateiname (Fertigungsdaten)</label>
+                <label for="inlineFilenameInput">Dateiname (Einzel-Slice / Fertigungsplatte)</label>
                 <input id="inlineFilenameInput" type="text" placeholder="druckjob.gcode" />
               </div>
               <div id="inlineReplaceWrap" class="send-field hidden">
@@ -3516,7 +3529,29 @@ MONITOR_PAGE_HTML = r"""<!doctype html>
         });
         repSel.value = "";
       }
+      const targetSel = $("inlineUploadTargetSelect");
+      if (targetSel) {
+        targetSel.value =
+          order && order.orca_upload_target === "production_plates"
+            ? "production_plates"
+            : "single_slices";
+      }
+      syncInlineTargetHint();
       syncInlineSendBar();
+    }
+
+    function syncInlineTargetHint() {
+      const hint = $("inlineTargetOverrideHint");
+      if (!hint) return;
+      const fn = $("inlineFilenameInput") ? String($("inlineFilenameInput").value || "").trim().toLowerCase() : "";
+      const isPrefixOverride = fn.startsWith("platte_") || fn.startsWith("end_");
+      if (isPrefixOverride) {
+        hint.textContent = "Hinweis: Dateiname beginnt mit PLATTE_ oder END_ → landet automatisch im Tab „Fertigungsplatten“.";
+        hint.className = "banner ok";
+      } else {
+        hint.textContent = "";
+        hint.className = "banner hidden";
+      }
     }
 
     function renderProjectHeader() {
@@ -3699,6 +3734,7 @@ MONITOR_PAGE_HTML = r"""<!doctype html>
 
     if ($("inlineFolderSelect")) $("inlineFolderSelect").addEventListener("change", syncInlineFolderUi);
     if ($("hdrIncludeProjChk")) $("hdrIncludeProjChk").addEventListener("change", syncInlineFolderUi);
+    if ($("inlineFilenameInput")) $("inlineFilenameInput").addEventListener("input", syncInlineTargetHint);
 
     if ($("inlineSendBtn")) {
       $("inlineSendBtn").addEventListener("click", () => {
@@ -3731,10 +3767,15 @@ MONITOR_PAGE_HTML = r"""<!doctype html>
         const replaceFileId = (chosen.length === 1 && $("inlineReplaceSelect")) ? ($("inlineReplaceSelect").value || "") : "";
 
         inlineUploadBusy = true;
+        const chosenUploadTarget = $("inlineUploadTargetSelect")
+          ? ($("inlineUploadTargetSelect").value || "single_slices")
+          : "single_slices";
         if (banner) {
           banner.textContent = wantProj
-            ? "Erzeuge Projekt-.3mf & lade Fertigungspaket an ForgeBase hoch…"
-            : "Lade Fertigungsdaten an ForgeBase hoch…";
+            ? "Erzeuge Projekt-.3mf & lade Paket an ForgeBase hoch…"
+            : chosenUploadTarget === "production_plates"
+            ? "Lade Fertigungsplatte an ForgeBase hoch…"
+            : "Lade Einzel-Slice an ForgeBase hoch…";
           banner.className = "banner";
         }
         syncInlineSendBar();
@@ -3742,6 +3783,7 @@ MONITOR_PAGE_HTML = r"""<!doctype html>
         orca.postMessage({
           type: "upload_bundle",
           order_id: selectedOrderId,
+          upload_target: chosenUploadTarget,
           position_id: $("inlinePosSelect") ? ($("inlinePosSelect").value || "") : "",
           folder_id: folderId,
           new_folder_name: newFolderName,
@@ -4949,6 +4991,15 @@ GCODE_ASSIGN_WINDOW_HTML = """<!doctype html>
     </div>
     <div id="ordersList" class="orders-list"></div>
 
+    <div>
+      <label for="uploadTargetSelect">Ziel in ForgeBase (OrcaSlicer-Weiche)</label>
+      <select id="uploadTargetSelect">
+        <option value="single_slices">Einzel-Slices (1-Stück-Kalkulation)</option>
+        <option value="production_plates">Fertigungsplatten (finale Druckplatte)</option>
+      </select>
+      <div id="targetOverrideHint" class="profile-confirm hidden" style="margin-top:6px;"></div>
+    </div>
+
     <div class="grid-2">
       <div>
         <label for="posSelect">Position im Auftrag</label>
@@ -4966,13 +5017,13 @@ GCODE_ASSIGN_WINDOW_HTML = """<!doctype html>
     </div>
 
     <div id="replaceWrap" class="hidden">
-      <label for="replaceSelect">Bestehende Fertigungsdatei ersetzen (optional · Rev. +1)</label>
+      <label for="replaceSelect">Bestehende Datei ersetzen (optional · Rev. +1)</label>
       <select id="replaceSelect"></select>
     </div>
 
     <div class="grid-2">
       <div>
-        <label for="filenameInput">Dateiname (Fertigungsdaten)</label>
+        <label for="filenameInput">Dateiname (Einzel-Slice / Fertigungsplatte)</label>
         <input id="filenameInput" type="text" placeholder="druckjob.gcode" />
       </div>
       <div>
@@ -5013,6 +5064,8 @@ GCODE_ASSIGN_WINDOW_HTML = """<!doctype html>
   const searchInput = document.getElementById("searchInput");
   const ordersListEl = document.getElementById("ordersList");
   const posSelect = document.getElementById("posSelect");
+  const uploadTargetSelect = document.getElementById("uploadTargetSelect");
+  const targetOverrideHint = document.getElementById("targetOverrideHint");
   const folderSelect = document.getElementById("folderSelect");
   const newFolderWrap = document.getElementById("newFolderWrap");
   const newFolderInput = document.getElementById("newFolderInput");
@@ -5289,7 +5342,29 @@ GCODE_ASSIGN_WINDOW_HTML = """<!doctype html>
     } else {
       replaceWrap.classList.add("hidden");
     }
+
+    // 4. OrcaSlicer-Weiche (Auftrags-Standard übernehmen)
+    if (uploadTargetSelect) {
+      uploadTargetSelect.value =
+        order && order.orca_upload_target === "production_plates"
+          ? "production_plates"
+          : "single_slices";
+    }
+    syncPopupTargetHint();
   }
+
+  function syncPopupTargetHint() {
+    if (!targetOverrideHint) return;
+    const fn = filenameInput ? String(filenameInput.value || "").trim().toLowerCase() : "";
+    if (fn.startsWith("platte_") || fn.startsWith("end_")) {
+      targetOverrideHint.textContent = "Hinweis: Dateiname beginnt mit PLATTE_ oder END_ → landet automatisch im Tab „Fertigungsplatten“.";
+      targetOverrideHint.classList.remove("hidden");
+    } else {
+      targetOverrideHint.textContent = "";
+      targetOverrideHint.classList.add("hidden");
+    }
+  }
+  if (filenameInput) filenameInput.addEventListener("input", syncPopupTargetHint);
 
   function renderOrders() {
     const q = (searchInput.value || "").trim().toLowerCase();
@@ -5394,9 +5469,12 @@ GCODE_ASSIGN_WINDOW_HTML = """<!doctype html>
     sendBtn.textContent = "Exportiere & sende…";
     profileConfirmBox.classList.add("hidden");
     statusMsg.className = "status-msg";
+    const chosenUploadTarget = uploadTargetSelect ? (uploadTargetSelect.value || "single_slices") : "single_slices";
     statusMsg.textContent = wantProject
-      ? "Erzeuge temporäre Projekt-.3mf & lade Fertigungspaket an ForgeBase hoch…"
-      : "Lade Fertigungsdatei an ForgeBase hoch…";
+      ? "Erzeuge temporäre Projekt-.3mf & lade Paket an ForgeBase hoch…"
+      : chosenUploadTarget === "production_plates"
+      ? "Lade Fertigungsplatte an ForgeBase hoch…"
+      : "Lade Einzel-Slice an ForgeBase hoch…";
 
     const chosenPlates = getSelectedPlates();
     if (capturedPlates.length > 0 && chosenPlates.length === 0) {
@@ -5409,6 +5487,7 @@ GCODE_ASSIGN_WINDOW_HTML = """<!doctype html>
     orca.postMessage({
       type: "upload_bundle",
       order_id: selectedOrderId,
+      upload_target: chosenUploadTarget,
       position_id: posSelect.value || "",
       folder_id: folderId,
       new_folder_name: newFolderName,
@@ -7219,6 +7298,11 @@ class ForgeBasePage(orca.pages.PagesPluginCapabilityBase):
                     )
                 ]
 
+                o["orca_upload_target"] = (
+                    "production_plates"
+                    if str(o.get("orca_upload_target") or "").strip().lower() == "production_plates"
+                    else "single_slices"
+                )
                 o["planned_printers"] = extract_order_planned_printers(o, device_by_id)
                 filtered.append(o)
 
@@ -7262,6 +7346,7 @@ class ForgeBasePage(orca.pages.PagesPluginCapabilityBase):
         new_folder_name: str = "",
         replace_file_id: str = "",
         note: str = "",
+        upload_target: str = "",
     ):
         tmp_dir = str(staged.get("tmp_dir") or "")
         staged_plates = list(staged.get("plates") or [])
@@ -7292,6 +7377,7 @@ class ForgeBasePage(orca.pages.PagesPluginCapabilityBase):
             last_rev = 1
             order_num = f"#{order_id}"
             profile_label = ""
+            resolved_upload_target = upload_target or ""
             resolved_folder_id = folder_id
             resolved_project_file_id = ""
             sent_plate_keys: list[str] = []
@@ -7330,6 +7416,8 @@ class ForgeBasePage(orca.pages.PagesPluginCapabilityBase):
                     fields["plate_name"] = p_name_val
                 if len(staged_plates) == 1 and replace_file_id:
                     fields["replace_file_id"] = replace_file_id
+                if upload_target:
+                    fields["upload_target"] = upload_target
                 if note:
                     fields["note"] = (
                         f"{sp.get('plate_label')}: {note}"
@@ -7348,6 +7436,8 @@ class ForgeBasePage(orca.pages.PagesPluginCapabilityBase):
                 if isinstance(res, dict):
                     last_rev = int(res.get("revision") or last_rev)
                     order_num = str(res.get("order_number") or order_num)
+                    if res.get("upload_target"):
+                        resolved_upload_target = str(res.get("upload_target")).strip()
                     if res.get("folder_id") and not resolved_folder_id:
                         resolved_folder_id = str(res.get("folder_id"))
                     if not resolved_project_file_id:
@@ -7372,12 +7462,17 @@ class ForgeBasePage(orca.pages.PagesPluginCapabilityBase):
                 if _CAPTURED_GCODE and (not sent_set or str(_CAPTURED_GCODE.get("plate_key") or "") in sent_set):
                     _CAPTURED_GCODE["sent_to"] = order_num
 
+            target_label = (
+                "Fertigungsplatten"
+                if resolved_upload_target == "production_plates"
+                else "Einzel-Slices"
+            )
             if len(staged_plates) > 1:
-                parts = [f"✓ {len(staged_plates)} Platten an {order_num} gesendet"]
+                parts = [f"✓ {len(staged_plates)} Platten an {order_num} gesendet ({target_label})"]
             else:
-                parts = [f"✓ An {order_num} gesendet (Rev. {last_rev})"]
+                parts = [f"✓ An {order_num} gesendet ({target_label} · Rev. {last_rev})"]
             if sent_project:
-                parts.append("Fertigungsdaten + Projekt-.3mf (1:N)" if linked_1_to_n else "Fertigungsdaten + Projekt-.3mf")
+                parts.append("inkl. Projekt-.3mf (1:N)" if linked_1_to_n else "inkl. Projekt-.3mf")
             if profile_label:
                 parts.append(f"Profil: {profile_label}")
 
@@ -7633,6 +7728,7 @@ class ForgeBasePage(orca.pages.PagesPluginCapabilityBase):
             folder_id = str(data.get("folder_id") or "").strip()
             new_folder_name = str(data.get("new_folder_name") or "").strip()
             replace_file_id = str(data.get("replace_file_id") or "").strip()
+            upload_target = str(data.get("upload_target") or "").strip()
             custom_filename = str(data.get("filename") or "").strip()
             note = str(data.get("note") or data.get("notes") or "").strip()
             include_project = bool(data.get("include_project", True))
@@ -7681,6 +7777,7 @@ class ForgeBasePage(orca.pages.PagesPluginCapabilityBase):
                     new_folder_name,
                     replace_file_id,
                     note,
+                    upload_target,
                 ),
                 daemon=True,
             ).start()
