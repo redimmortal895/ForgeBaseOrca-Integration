@@ -3770,11 +3770,17 @@ MONITOR_PAGE_HTML = r"""<!doctype html>
         const chosenUploadTarget = $("inlineUploadTargetSelect")
           ? ($("inlineUploadTargetSelect").value || "single_slices")
           : "single_slices";
+        const singleFnLower = (chosen.length === 1 && $("inlineFilenameInput") ? ($("inlineFilenameInput").value || "") : "").trim().toLowerCase();
+        const isProdPlateSend =
+          chosenUploadTarget === "production_plates" ||
+          singleFnLower.startsWith("platte_") ||
+          singleFnLower.startsWith("end_");
+        const effectiveWantProj = isProdPlateSend ? false : wantProj;
         if (banner) {
-          banner.textContent = wantProj
-            ? "Erzeuge Projekt-.3mf & lade Paket an ForgeBase hoch…"
-            : chosenUploadTarget === "production_plates"
+          banner.textContent = isProdPlateSend
             ? "Lade Fertigungsplatte an ForgeBase hoch…"
+            : effectiveWantProj
+            ? "Erzeuge Projekt-.3mf & lade Einzel-Slice + Projekt-.3mf an ForgeBase hoch…"
             : "Lade Einzel-Slice an ForgeBase hoch…";
           banner.className = "banner";
         }
@@ -3785,10 +3791,10 @@ MONITOR_PAGE_HTML = r"""<!doctype html>
           order_id: selectedOrderId,
           upload_target: chosenUploadTarget,
           position_id: $("inlinePosSelect") ? ($("inlinePosSelect").value || "") : "",
-          folder_id: folderId,
-          new_folder_name: newFolderName,
-          replace_file_id: replaceFileId,
-          include_project: wantProj,
+          folder_id: isProdPlateSend ? "" : folderId,
+          new_folder_name: isProdPlateSend ? "" : newFolderName,
+          replace_file_id: isProdPlateSend ? "" : replaceFileId,
+          include_project: effectiveWantProj,
           plate_keys: chosen.map((p) => p.plate_key),
           filename: chosen.length === 1 && $("inlineFilenameInput") ? ($("inlineFilenameInput").value || "").trim() : "",
           note: $("inlineNoteInput") ? ($("inlineNoteInput").value || "").trim() : ""
@@ -5470,10 +5476,16 @@ GCODE_ASSIGN_WINDOW_HTML = """<!doctype html>
     profileConfirmBox.classList.add("hidden");
     statusMsg.className = "status-msg";
     const chosenUploadTarget = uploadTargetSelect ? (uploadTargetSelect.value || "single_slices") : "single_slices";
-    statusMsg.textContent = wantProject
-      ? "Erzeuge temporäre Projekt-.3mf & lade Paket an ForgeBase hoch…"
-      : chosenUploadTarget === "production_plates"
+    const popupFnLower = (filenameInput && filenameInput.value ? filenameInput.value : "").trim().toLowerCase();
+    const isPopupProdPlateSend =
+      chosenUploadTarget === "production_plates" ||
+      popupFnLower.startsWith("platte_") ||
+      popupFnLower.startsWith("end_");
+    const effectivePopupWantProject = isPopupProdPlateSend ? false : wantProject;
+    statusMsg.textContent = isPopupProdPlateSend
       ? "Lade Fertigungsplatte an ForgeBase hoch…"
+      : effectivePopupWantProject
+      ? "Erzeuge temporäre Projekt-.3mf & lade Einzel-Slice + Projekt-.3mf an ForgeBase hoch…"
       : "Lade Einzel-Slice an ForgeBase hoch…";
 
     const chosenPlates = getSelectedPlates();
@@ -5489,10 +5501,10 @@ GCODE_ASSIGN_WINDOW_HTML = """<!doctype html>
       order_id: selectedOrderId,
       upload_target: chosenUploadTarget,
       position_id: posSelect.value || "",
-      folder_id: folderId,
-      new_folder_name: newFolderName,
-      replace_file_id: chosenPlates.length > 1 ? "" : replaceFileId,
-      include_project: wantProject,
+      folder_id: isPopupProdPlateSend ? "" : folderId,
+      new_folder_name: isPopupProdPlateSend ? "" : newFolderName,
+      replace_file_id: isPopupProdPlateSend || chosenPlates.length > 1 ? "" : replaceFileId,
+      include_project: effectivePopupWantProject,
       plate_keys: chosenPlates.map((p) => p.plate_key),
       filename: chosenPlates.length > 1 ? "" : (filenameInput && filenameInput.value ? filenameInput.value : "").trim(),
       note: (noteInput.value || "").trim()
