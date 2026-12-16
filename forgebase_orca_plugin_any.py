@@ -2238,6 +2238,8 @@ def build_order_card_view(order: dict, device_by_id: dict[int, dict] | None = No
             {
                 "id": p.get("id"),
                 "title": str(p.get("title") or "Position").strip(),
+                "type": str(p.get("type") or "production").strip().lower(),
+                "quantity": max(1, int(p.get("quantity") or 1)),
                 "device_name": p_dev,
             }
         )
@@ -3099,7 +3101,7 @@ MONITOR_PAGE_HTML = r"""<!doctype html>
                   <option value="production_plates">Fertigungsplatten (finale Druckplatte)</option>
                 </select>
               </div>
-              <div class="send-field">
+              <div id="inlinePosFieldWrap" class="send-field">
                 <label for="inlinePosSelect">Position im Auftrag</label>
                 <select id="inlinePosSelect"></select>
               </div>
@@ -3113,6 +3115,11 @@ MONITOR_PAGE_HTML = r"""<!doctype html>
               </div>
             </div>
             <div id="inlineTargetOverrideHint" class="banner hidden" style="margin-top:6px;"></div>
+
+            <div id="inlinePlatePosWrap" class="send-field hidden" style="margin-top:8px;">
+              <label>Teile auf dieser Platte (Quell-Positionen)</label>
+              <div id="inlinePlatePosRows" style="display:flex;flex-direction:column;gap:6px;margin-top:4px;max-height:170px;overflow-y:auto;padding:8px;border-radius:10px;background:rgba(15,23,42,0.55);border:1px solid rgba(148,163,184,0.2);"></div>
+            </div>
 
             <div id="inlineNewFolderWrap" class="send-field hidden">
               <label for="inlineNewFolderInput">Neuer Modell-Ordner (wird direkt angelegt)</label>
@@ -3536,15 +3543,102 @@ MONITOR_PAGE_HTML = r"""<!doctype html>
             ? "production_plates"
             : "single_slices";
       }
+      renderInlinePlatePositions(order);
       syncInlineTargetHint();
       syncInlineSendBar();
     }
 
+    function renderInlinePlatePositions(order) {
+      const wrap = $("inlinePlatePosRows");
+      if (!wrap) return;
+      wrap.innerHTML = "";
+      const allPos = (order && Array.isArray(order.positions)) ? order.positions : [];
+      if (allPos.length === 0) {
+        const empty = document.createElement("div");
+        empty.style.fontSize = "11px";
+        empty.style.color = "var(--muted)";
+        empty.textContent = "Keine Auftragspositionen vorhanden.";
+        wrap.appendChild(empty);
+        return;
+      }
+      allPos.forEach((p, idx) => {
+        const row = document.createElement("div");
+        row.style.display = "flex";
+        row.style.alignItems = "center";
+        row.style.justifyContent = "space-between";
+        row.style.gap = "8px";
+        row.style.padding = "4px 6px";
+        row.style.borderRadius = "8px";
+        row.style.background = "rgba(30,41,59,0.65)";
+
+        const lbl = document.createElement("span");
+        lbl.style.fontSize = "12px";
+        lbl.style.color = "#e2e8f0";
+        lbl.style.overflow = "hidden";
+        lbl.style.textOverflow = "ellipsis";
+        lbl.style.whiteSpace = "nowrap";
+        const num = "Pos. " + String(idx + 1).padStart(2, "0");
+        const qtyHint = p && p.quantity ? ` (Soll: ${Number(p.quantity)})` : "";
+        lbl.textContent = `${num} · ${p.title || "Position"}${qtyHint}`;
+        lbl.title = lbl.textContent;
+
+        const right = document.createElement("div");
+        right.style.display = "flex";
+        right.style.alignItems = "center";
+        right.style.gap = "6px";
+        right.style.flexShrink = "0";
+
+        const qtyLbl = document.createElement("span");
+        qtyLbl.style.fontSize = "11px";
+        qtyLbl.style.color = "#94a3b8";
+        qtyLbl.textContent = "Anzahl Teile:";
+
+        const inp = document.createElement("input");
+        inp.type = "number";
+        inp.min = "0";
+        inp.step = "1";
+        inp.value = "0";
+        inp.dataset.posId = String(p.id || "");
+        inp.className = "inline-plate-pos-qty";
+        inp.style.width = "64px";
+        inp.style.padding = "4px 6px";
+        inp.style.textAlign = "center";
+        inp.style.fontWeight = "700";
+
+        right.appendChild(qtyLbl);
+        right.appendChild(inp);
+        row.appendChild(lbl);
+        row.appendChild(right);
+        wrap.appendChild(row);
+      });
+    }
+
+    function collectInlinePlatePositionAllocations() {
+      const inputs = document.querySelectorAll("#inlinePlatePosRows .inline-plate-pos-qty");
+      const result = [];
+      inputs.forEach((inp) => {
+        const pid = String(inp.dataset.posId || "").trim();
+        const qty = Math.max(0, Math.round(Number(inp.value) || 0));
+        if (pid && qty > 0) {
+          result.push({ position_id: pid, quantity: qty });
+        }
+      });
+      return result;
+    }
+
     function syncInlineTargetHint() {
       const hint = $("inlineTargetOverrideHint");
-      if (!hint) return;
+      const targetVal = $("inlineUploadTargetSelect") ? ($("inlineUploadTargetSelect").value || "single_slices") : "single_slices";
       const fn = $("inlineFilenameInput") ? String($("inlineFilenameInput").value || "").trim().toLowerCase() : "";
       const isPrefixOverride = fn.startsWith("platte_") || fn.startsWith("end_");
+      const isPlatesMode = targetVal === "production_plates" || isPrefixOverride;
+
+      const posWrap = $("inlinePosFieldWrap");
+      const platePosWrap = $("inlinePlatePosWrap");
+      if (posWrap) posWrap.classList.toggle("hidden", isPlatesMode);
+      if (platePosWrap) platePosWrap.classList.toggle("hidden", !isPlatesMode);
+
+      if (!hint) return;
       if (isPrefixOverride) {
         hint.textContent = "Hinweis: Dateiname beginnt mit PLATTE_ oder END_ → landet automatisch im Tab „Fertigungsplatten“.";
         hint.className = "banner ok";
@@ -3735,6 +3829,7 @@ MONITOR_PAGE_HTML = r"""<!doctype html>
     if ($("inlineFolderSelect")) $("inlineFolderSelect").addEventListener("change", syncInlineFolderUi);
     if ($("hdrIncludeProjChk")) $("hdrIncludeProjChk").addEventListener("change", syncInlineFolderUi);
     if ($("inlineFilenameInput")) $("inlineFilenameInput").addEventListener("input", syncInlineTargetHint);
+    if ($("inlineUploadTargetSelect")) $("inlineUploadTargetSelect").addEventListener("change", syncInlineTargetHint);
 
     if ($("inlineSendBtn")) {
       $("inlineSendBtn").addEventListener("click", () => {
@@ -3790,7 +3885,8 @@ MONITOR_PAGE_HTML = r"""<!doctype html>
           type: "upload_bundle",
           order_id: selectedOrderId,
           upload_target: chosenUploadTarget,
-          position_id: $("inlinePosSelect") ? ($("inlinePosSelect").value || "") : "",
+          position_id: isProdPlateSend ? "" : ($("inlinePosSelect") ? ($("inlinePosSelect").value || "") : ""),
+          position_allocations: isProdPlateSend ? collectInlinePlatePositionAllocations() : [],
           folder_id: isProdPlateSend ? "" : folderId,
           new_folder_name: isProdPlateSend ? "" : newFolderName,
           replace_file_id: isProdPlateSend ? "" : replaceFileId,
@@ -5006,8 +5102,13 @@ GCODE_ASSIGN_WINDOW_HTML = """<!doctype html>
       <div id="targetOverrideHint" class="profile-confirm hidden" style="margin-top:6px;"></div>
     </div>
 
+    <div id="popupPlatePosWrap" class="hidden">
+      <label>Teile auf dieser Platte (Quell-Positionen)</label>
+      <div id="popupPlatePosRows" style="display:flex;flex-direction:column;gap:6px;margin-top:4px;max-height:170px;overflow-y:auto;padding:8px;border-radius:10px;background:#0f172a;border:1px solid #334155;"></div>
+    </div>
+
     <div class="grid-2">
-      <div>
+      <div id="popupPosFieldWrap">
         <label for="posSelect">Position im Auftrag</label>
         <select id="posSelect"></select>
       </div>
@@ -5356,13 +5457,101 @@ GCODE_ASSIGN_WINDOW_HTML = """<!doctype html>
           ? "production_plates"
           : "single_slices";
     }
+    renderPopupPlatePositions(order);
     syncPopupTargetHint();
   }
 
+  function renderPopupPlatePositions(order) {
+    const wrap = document.getElementById("popupPlatePosRows");
+    if (!wrap) return;
+    wrap.innerHTML = "";
+    const allPos = (order && Array.isArray(order.positions)) ? order.positions : [];
+    if (allPos.length === 0) {
+      const empty = document.createElement("div");
+      empty.style.fontSize = "11px";
+      empty.style.color = "#94a3b8";
+      empty.textContent = "Keine Auftragspositionen vorhanden.";
+      wrap.appendChild(empty);
+      return;
+    }
+    allPos.forEach((p, idx) => {
+      const row = document.createElement("div");
+      row.style.display = "flex";
+      row.style.alignItems = "center";
+      row.style.justifyContent = "space-between";
+      row.style.gap = "8px";
+      row.style.padding = "4px 6px";
+      row.style.borderRadius = "8px";
+      row.style.background = "#1e293b";
+
+      const lbl = document.createElement("span");
+      lbl.style.fontSize = "12px";
+      lbl.style.color = "#e2e8f0";
+      lbl.style.overflow = "hidden";
+      lbl.style.textOverflow = "ellipsis";
+      lbl.style.whiteSpace = "nowrap";
+      const num = "Pos. " + String(idx + 1).padStart(2, "0");
+      const qtyHint = p && p.quantity ? ` (Soll: ${Number(p.quantity)})` : "";
+      lbl.textContent = `${num} · ${p.title || "Position"}${qtyHint}`;
+      lbl.title = lbl.textContent;
+
+      const right = document.createElement("div");
+      right.style.display = "flex";
+      right.style.alignItems = "center";
+      right.style.gap = "6px";
+      right.style.flexShrink = "0";
+
+      const qtyLbl = document.createElement("span");
+      qtyLbl.style.fontSize = "11px";
+      qtyLbl.style.color = "#94a3b8";
+      qtyLbl.textContent = "Anzahl Teile:";
+
+      const inp = document.createElement("input");
+      inp.type = "number";
+      inp.min = "0";
+      inp.step = "1";
+      inp.value = "0";
+      inp.dataset.posId = String(p.id || "");
+      inp.className = "popup-plate-pos-qty";
+      inp.style.width = "64px";
+      inp.style.padding = "4px 6px";
+      inp.style.textAlign = "center";
+      inp.style.fontWeight = "700";
+
+      right.appendChild(qtyLbl);
+      right.appendChild(inp);
+      row.appendChild(lbl);
+      row.appendChild(right);
+      wrap.appendChild(row);
+    });
+  }
+
+  function collectPopupPlatePositionAllocations() {
+    const inputs = document.querySelectorAll("#popupPlatePosRows .popup-plate-pos-qty");
+    const result = [];
+    inputs.forEach((inp) => {
+      const pid = String(inp.dataset.posId || "").trim();
+      const qty = Math.max(0, Math.round(Number(inp.value) || 0));
+      if (pid && qty > 0) {
+        result.push({ position_id: pid, quantity: qty });
+      }
+    });
+    return result;
+  }
+
   function syncPopupTargetHint() {
-    if (!targetOverrideHint) return;
+    const targetVal = uploadTargetSelect ? (uploadTargetSelect.value || "single_slices") : "single_slices";
     const fn = filenameInput ? String(filenameInput.value || "").trim().toLowerCase() : "";
-    if (fn.startsWith("platte_") || fn.startsWith("end_")) {
+    const isPrefixOverride = fn.startsWith("platte_") || fn.startsWith("end_");
+    const isPlatesMode = targetVal === "production_plates" || isPrefixOverride;
+
+    const posWrap = document.getElementById("popupPosFieldWrap");
+    const platePosWrap = document.getElementById("popupPlatePosWrap");
+    if (posWrap) posWrap.classList.toggle("hidden", isPlatesMode);
+    if (platePosWrap) platePosWrap.classList.toggle("hidden", !isPlatesMode);
+
+    if (!targetOverrideHint) return;
+    if (isPrefixOverride) {
       targetOverrideHint.textContent = "Hinweis: Dateiname beginnt mit PLATTE_ oder END_ → landet automatisch im Tab „Fertigungsplatten“.";
       targetOverrideHint.classList.remove("hidden");
     } else {
@@ -5371,6 +5560,7 @@ GCODE_ASSIGN_WINDOW_HTML = """<!doctype html>
     }
   }
   if (filenameInput) filenameInput.addEventListener("input", syncPopupTargetHint);
+  if (uploadTargetSelect) uploadTargetSelect.addEventListener("change", syncPopupTargetHint);
 
   function renderOrders() {
     const q = (searchInput.value || "").trim().toLowerCase();
@@ -5500,7 +5690,8 @@ GCODE_ASSIGN_WINDOW_HTML = """<!doctype html>
       type: "upload_bundle",
       order_id: selectedOrderId,
       upload_target: chosenUploadTarget,
-      position_id: posSelect.value || "",
+      position_id: isPopupProdPlateSend ? "" : (posSelect.value || ""),
+      position_allocations: isPopupProdPlateSend ? collectPopupPlatePositionAllocations() : [],
       folder_id: isPopupProdPlateSend ? "" : folderId,
       new_folder_name: isPopupProdPlateSend ? "" : newFolderName,
       replace_file_id: isPopupProdPlateSend || chosenPlates.length > 1 ? "" : replaceFileId,
@@ -7359,6 +7550,7 @@ class ForgeBasePage(orca.pages.PagesPluginCapabilityBase):
         replace_file_id: str = "",
         note: str = "",
         upload_target: str = "",
+        position_allocations: list | None = None,
     ):
         tmp_dir = str(staged.get("tmp_dir") or "")
         staged_plates = list(staged.get("plates") or [])
@@ -7430,6 +7622,8 @@ class ForgeBasePage(orca.pages.PagesPluginCapabilityBase):
                     fields["replace_file_id"] = replace_file_id
                 if upload_target:
                     fields["upload_target"] = upload_target
+                if position_allocations:
+                    fields["position_allocations"] = json.dumps(position_allocations, ensure_ascii=False)
                 if note:
                     fields["note"] = (
                         f"{sp.get('plate_label')}: {note}"
@@ -7741,6 +7935,17 @@ class ForgeBasePage(orca.pages.PagesPluginCapabilityBase):
             new_folder_name = str(data.get("new_folder_name") or "").strip()
             replace_file_id = str(data.get("replace_file_id") or "").strip()
             upload_target = str(data.get("upload_target") or "").strip()
+            raw_pos_allocs = data.get("position_allocations")
+            position_allocations = [
+                {
+                    "position_id": str(a.get("position_id") or "").strip(),
+                    "quantity": max(0, int(a.get("quantity") or 0)),
+                }
+                for a in (raw_pos_allocs if isinstance(raw_pos_allocs, list) else [])
+                if isinstance(a, dict)
+                and str(a.get("position_id") or "").strip()
+                and int(a.get("quantity") or 0) > 0
+            ]
             custom_filename = str(data.get("filename") or "").strip()
             note = str(data.get("note") or data.get("notes") or "").strip()
             include_project = bool(data.get("include_project", True))
@@ -7790,6 +7995,7 @@ class ForgeBasePage(orca.pages.PagesPluginCapabilityBase):
                     replace_file_id,
                     note,
                     upload_target,
+                    position_allocations,
                 ),
                 daemon=True,
             ).start()
