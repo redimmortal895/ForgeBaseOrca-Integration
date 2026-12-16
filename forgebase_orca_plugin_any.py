@@ -42,9 +42,14 @@ _FDM_CATEGORY_TOKENS = {"3d drucker", "3d druck", "3d printer", "fdm drucker", "
 _NON_FDM_TECH_KEYWORDS = ("sla", "msla", "dlp", "lcd", "resin", "harz", "sls", "mjf")
 
 ORDER_STATUS_LABELS = {
+    "inquiry": "Anfrage",
     "open": "Offen",
-    "active": "In Arbeit",
-    "completed": "Fertig",
+    "awaiting_confirmation": "Warten auf Bestätigung",
+    "production": "Fertigung",
+    "active": "Fertigung",
+    "shipping": "Versand",
+    "completed": "Abgeschlossen",
+    "rejected": "Abgelehnt",
     "cancelled": "Storniert",
 }
 
@@ -2240,6 +2245,8 @@ def build_order_card_view(order: dict, device_by_id: dict[int, dict] | None = No
                 "title": str(p.get("title") or "Position").strip(),
                 "type": str(p.get("type") or "production").strip().lower(),
                 "quantity": max(1, int(p.get("quantity") or 1)),
+                "produced_quantity": max(0, int(p.get("produced_quantity") or 0)),
+                "status": str(p.get("status") or "open").strip().lower(),
                 "device_name": p_dev,
             }
         )
@@ -2262,17 +2269,32 @@ def build_order_card_view(order: dict, device_by_id: dict[int, dict] | None = No
             "original_name": str(mf.get("original_name") or mf.get("filename") or "Projektdatei"),
             "revision": int(mf.get("revision") or 1),
             "position_id": str(mf.get("position_id") or ""),
+            "file_role": str(mf.get("file_role") or "manufacturing"),
         }
         for mf in (raw_files if isinstance(raw_files, list) else [])
         if isinstance(mf, dict)
         and mf.get("id")
+        and mf.get("file_role") != "production_plate"
         and (
             mf.get("file_role") == "manufacturing"
             or (
                 mf.get("file_role") == "model"
                 and str(mf.get("ext") or "").lower() == "3mf"
+                and str(mf.get("file_category") or "").strip().lower() != "raw_model"
             )
         )
+    ]
+    production_plate_files = [
+        {
+            "id": str(mf.get("id") or ""),
+            "original_name": str(mf.get("original_name") or mf.get("filename") or "Fertigungsplatte"),
+            "revision": int(mf.get("revision") or 1),
+            "file_role": "production_plate",
+        }
+        for mf in (raw_files if isinstance(raw_files, list) else [])
+        if isinstance(mf, dict)
+        and mf.get("id")
+        and mf.get("file_role") == "production_plate"
     ]
 
     return {
@@ -2290,6 +2312,7 @@ def build_order_card_view(order: dict, device_by_id: dict[int, dict] | None = No
         "positions": enriched_positions,
         "model_folders": model_folders,
         "manufacturing_files": manufacturing_files,
+        "production_plate_files": production_plate_files,
         "orca_upload_target": (
             "production_plates"
             if str(order.get("orca_upload_target") or "").strip().lower() == "production_plates"
@@ -2778,94 +2801,115 @@ MONITOR_PAGE_HTML = r"""<!doctype html>
     }
     .mon-ok { color: var(--green); font-family: ui-sans-serif, system-ui, sans-serif; font-weight: 600; }
 
-    /* Orders Sub-Tab */
-    .orders-toolbar { display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between; gap: 10px; }
+    /* Orders Sub-Tab: 2-Spalten-Workspace */
+    .orders-workspace {
+      display: grid;
+      grid-template-columns: minmax(320px, 45fr) minmax(380px, 55fr);
+      gap: 14px;
+      align-items: start;
+    }
+    @media (max-width: 920px) {
+      .orders-workspace { grid-template-columns: 1fr; }
+    }
+    .orders-col-left {
+      display: flex;
+      flex-direction: column;
+      gap: 12px;
+      min-width: 0;
+    }
+    .orders-list-card {
+      background: var(--surface);
+      border: 1px solid var(--border);
+      border-radius: 15px;
+      padding: 12px 13px;
+      display: flex;
+      flex-direction: column;
+      gap: 10px;
+    }
+    .orders-toolbar { display: flex; flex-wrap: nowrap; align-items: center; justify-content: space-between; gap: 8px; }
     .search-input {
-      flex: 1 1 240px; padding: 8px 12px; border-radius: 10px;
-      border: 1px solid var(--border); background: var(--surface); color: var(--text); font-size: 12px; outline: none;
+      flex: 1 1 auto; min-width: 0; padding: 7px 11px; border-radius: 10px;
+      border: 1px solid var(--border); background: var(--surface-3); color: var(--text); font-size: 12px; outline: none;
     }
     .search-input:focus { border-color: var(--blue); }
-    .orders-grid { display: grid; grid-template-columns: repeat(auto-fill, minmax(320px, 1fr)); gap: 12px; }
+    .orders-grid {
+      display: flex;
+      flex-direction: column;
+      gap: 8px;
+      max-height: 440px;
+      overflow-y: auto;
+      padding-right: 2px;
+    }
     .o-card {
-      background: var(--surface); border: 1px solid var(--border); border-radius: 14px;
-      padding: 14px 16px; display: flex; flex-direction: column; gap: 8px;
+      background: var(--surface-3); border: 1px solid var(--border); border-radius: 12px;
+      padding: 10px 12px; display: flex; flex-direction: column; gap: 6px;
       cursor: pointer; transition: border-color .14s ease, background .14s ease, box-shadow .14s ease;
     }
-    .o-card:hover { border-color: rgba(148, 163, 184, 0.42); background: rgba(24, 34, 53, 0.85); }
+    .o-card:hover { border-color: rgba(148, 163, 184, 0.45); background: rgba(24, 34, 53, 0.9); }
     .o-card.active { border-color: rgba(59, 130, 246, 0.35); }
     .o-card.selected {
       border-color: #3b82f6;
-      background: linear-gradient(180deg, rgba(37, 99, 235, 0.2), rgba(18, 26, 41, 0.96));
-      box-shadow: 0 0 0 1px rgba(59, 130, 246, 0.45), 0 6px 20px rgba(37, 99, 235, 0.16);
+      background: linear-gradient(180deg, rgba(37, 99, 235, 0.22), rgba(18, 26, 41, 0.96));
+      box-shadow: 0 0 0 1px rgba(59, 130, 246, 0.45), 0 4px 16px rgba(37, 99, 235, 0.16);
     }
     .o-sel-badge {
       display: inline-flex; align-items: center; gap: 4px;
-      padding: 2px 8px; border-radius: 999px; font-size: 10px; font-weight: 800;
+      padding: 2px 7px; border-radius: 999px; font-size: 10px; font-weight: 800;
       background: #2563eb; color: #fff;
     }
     .o-printer.match {
       border-color: rgba(52, 211, 153, 0.5); background: rgba(16, 185, 129, 0.16); color: #34d399;
     }
 
-    /* Integrated Slicer / Project Header in Aufträge */
+    /* Integrated Slicer / Project Header in Aufträge (linke Spalte oben) */
     .proj-hdr-card {
       background: var(--surface); border: 1px solid var(--border); border-radius: 15px;
-      padding: 13px 15px; display: flex; flex-direction: column; gap: 9px; margin-bottom: 12px;
+      padding: 12px 13px; display: flex; flex-direction: column; gap: 9px;
     }
     .proj-hdr-top {
       display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between; gap: 8px;
     }
-    .proj-pills { display: flex; flex-wrap: wrap; align-items: center; gap: 7px; }
-    .s-pill {
-      display: inline-flex; align-items: center; gap: 5px;
-      padding: 4px 11px; border-radius: 999px; font-size: 11.5px; font-weight: 700;
-      font-family: ui-monospace, Consolas, monospace;
-      background: rgba(59, 130, 246, 0.15); border: 1px solid rgba(59, 130, 246, 0.4); color: #93c5fd;
-    }
-    .s-pill.ok {
-      background: rgba(16, 185, 129, 0.16); border-color: rgba(52, 211, 153, 0.48); color: #34d399;
-    }
-    .s-pill.warn {
-      background: rgba(245, 158, 11, 0.14); border-color: rgba(251, 191, 36, 0.45); color: #fbbf24;
-      font-family: ui-sans-serif, system-ui, sans-serif;
+    .proj-hdr-title {
+      font-size: 12px; font-weight: 800; color: #f8fafc; letter-spacing: 0.01em;
     }
     .proj-hdr-actions { display: flex; align-items: center; gap: 6px; flex-wrap: wrap; }
     .file-pick-btn {
-      display: inline-flex; align-items: center; gap: 4px; padding: 5px 10px; border-radius: 9px;
+      display: inline-flex; align-items: center; gap: 4px; padding: 4px 9px; border-radius: 8px;
       border: 1px solid var(--border); background: var(--surface-2); color: #cbd5e1;
       font-size: 11px; font-weight: 600; cursor: pointer;
     }
     .file-pick-btn:hover { border-color: #60a5fa; color: #fff; }
     .hdr-plates-list {
-      display: flex; flex-direction: column; gap: 4px;
-      padding: 7px 9px; border-radius: 10px; background: var(--surface-3); border: 1px solid var(--border);
-    }
-    .hdr-plates-top {
-      display: flex; align-items: center; justify-content: space-between; font-size: 10.5px; color: var(--muted); font-weight: 600;
+      display: flex; flex-direction: column; gap: 5px;
     }
     .hdr-plate-row {
       display: flex; align-items: center; justify-content: space-between; gap: 8px;
-      padding: 4px 8px; border-radius: 7px; background: rgba(24, 34, 53, 0.72); font-size: 11.5px;
+      padding: 7px 9px; border-radius: 9px; background: var(--surface-3); border: 1px solid var(--border);
     }
     .hdr-plate-left {
-      display: inline-flex; align-items: center; gap: 7px; min-width: 0; cursor: pointer; color: #e2e8f0; font-weight: 600;
+      display: flex; align-items: flex-start; gap: 8px; min-width: 0; flex: 1; cursor: pointer;
     }
-    .hdr-plate-left input[type="checkbox"] { accent-color: #2563eb; cursor: pointer; margin: 0; }
+    .hdr-plate-left input[type="checkbox"] { accent-color: #2563eb; cursor: pointer; margin: 2px 0 0 0; flex-shrink: 0; }
+    .hdr-plate-info { display: flex; flex-direction: column; gap: 2px; min-width: 0; flex: 1; }
     .hdr-plate-fname {
-      font-family: ui-monospace, Consolas, monospace; font-size: 11px; color: #cbd5e1;
-      overflow: hidden; text-overflow: ellipsis; white-space: nowrap; max-width: 380px;
+      font-family: ui-monospace, Consolas, monospace; font-size: 11.5px; font-weight: 700; color: #f1f5f9;
+      overflow: hidden; text-overflow: ellipsis; white-space: nowrap;
     }
-    .hdr-plate-right {
-      display: inline-flex; align-items: center; gap: 8px; flex-shrink: 0;
-      font-family: ui-monospace, Consolas, monospace; font-size: 11px; color: var(--muted);
+    .hdr-plate-sub {
+      font-size: 10.5px; color: var(--muted); font-family: ui-monospace, Consolas, monospace;
+      overflow: hidden; text-overflow: ellipsis; white-space: nowrap;
     }
     .hdr-plate-rm {
-      background: transparent; border: none; color: var(--subtle); cursor: pointer; font-size: 14px; line-height: 1; padding: 0 3px;
+      background: transparent; border: none; color: var(--subtle); cursor: pointer; font-size: 15px; line-height: 1; padding: 2px 5px; flex-shrink: 0;
     }
     .hdr-plate-rm:hover { color: var(--red); }
+    .hdr-plates-empty {
+      padding: 10px 12px; border-radius: 9px; background: var(--surface-3); border: 1px dashed rgba(251, 191, 36, 0.4);
+      font-size: 11.5px; color: #fbbf24;
+    }
     .hdr-proj-row {
-      display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between; gap: 8px;
-      padding-top: 6px; border-top: 1px solid rgba(148, 163, 184, 0.1); font-size: 11.5px;
+      display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between; gap: 6px;
+      padding-top: 7px; border-top: 1px solid rgba(148, 163, 184, 0.12); font-size: 11px;
     }
     .hdr-proj-chk {
       display: inline-flex; align-items: center; gap: 7px; cursor: pointer; color: #e2e8f0; font-weight: 600;
@@ -2876,12 +2920,82 @@ MONITOR_PAGE_HTML = r"""<!doctype html>
       cursor: pointer; text-decoration: underline; padding: 0 3px;
     }
 
-    /* Integrated Bottom Send Panel */
+    /* Rechte Spalte: Konfiguration & Senden */
     .send-dock-card {
-      margin-top: 14px; background: var(--surface); border: 1px solid rgba(59, 130, 246, 0.35);
-      border-radius: 15px; padding: 14px 16px; display: flex; flex-direction: column; gap: 10px;
+      background: var(--surface); border: 1px solid rgba(59, 130, 246, 0.35);
+      border-radius: 15px; padding: 15px 16px; display: flex; flex-direction: column; gap: 12px;
+      min-height: 540px;
     }
-    .send-grid { display: grid; grid-template-columns: repeat(auto-fit, minmax(210px, 1fr)); gap: 10px; }
+    .send-order-head {
+      padding-bottom: 10px; border-bottom: 1px solid rgba(148, 163, 184, 0.14);
+      display: flex; flex-direction: column; gap: 3px;
+    }
+    .send-order-title { font-size: 14px; font-weight: 800; color: #f8fafc; }
+    .send-order-sub { font-size: 11.5px; color: var(--muted); }
+    .seg-control {
+      display: grid; grid-template-columns: 1fr 1fr; gap: 4px;
+      padding: 4px; border-radius: 11px; background: var(--surface-3); border: 1px solid var(--border);
+    }
+    .seg-btn {
+      padding: 8px 10px; border-radius: 8px; border: 1px solid transparent;
+      background: transparent; color: var(--muted); font-size: 12px; font-weight: 700;
+      cursor: pointer; transition: all .14s ease; text-align: center;
+    }
+    .seg-btn:hover { color: #f1f5f9; }
+    .seg-btn.active {
+      background: #2563eb; color: #ffffff; border-color: rgba(147, 197, 253, 0.35);
+      box-shadow: 0 2px 10px rgba(37, 99, 235, 0.32);
+    }
+    .plate-pos-list {
+      display: flex; flex-direction: column; gap: 6px; margin-top: 5px;
+      max-height: 220px; overflow-y: auto; padding: 8px; border-radius: 10px;
+      background: var(--surface-3); border: 1px solid var(--border);
+    }
+    .plate-pos-row {
+      display: flex; align-items: center; justify-content: space-between; gap: 8px;
+      padding: 6px 8px; border-radius: 8px; background: rgba(24, 34, 53, 0.8);
+    }
+    .plate-pos-info {
+      display: flex; align-items: center; gap: 7px; min-width: 0; flex: 1;
+    }
+    .plate-pos-badge {
+      padding: 2px 6px; border-radius: 6px; font-family: ui-monospace, Consolas, monospace;
+      font-size: 10.5px; font-weight: 800; background: rgba(59, 130, 246, 0.16);
+      border: 1px solid rgba(59, 130, 246, 0.35); color: #93c5fd; flex-shrink: 0;
+    }
+    .plate-pos-text {
+      font-size: 12px; color: #e2e8f0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap;
+    }
+    .plate-pos-meta { font-size: 11px; color: var(--muted); font-weight: 500; }
+    .qty-stepper {
+      display: inline-flex; align-items: center; gap: 3px; flex-shrink: 0;
+    }
+    .qty-step-btn {
+      width: 26px; height: 26px; border-radius: 7px; border: 1px solid var(--border);
+      background: var(--surface-2); color: #e2e8f0; font-size: 14px; font-weight: 700;
+      cursor: pointer; display: inline-flex; align-items: center; justify-content: center;
+    }
+    .qty-step-btn:hover { border-color: #60a5fa; color: #fff; }
+    .qty-step-inp {
+      width: 48px !important; padding: 4px 4px !important; text-align: center;
+      font-weight: 700; font-family: ui-monospace, Consolas, monospace;
+    }
+    .adv-toggle-btn {
+      display: flex; align-items: center; justify-content: space-between; width: 100%;
+      padding: 8px 11px; border-radius: 10px; border: 1px solid var(--border);
+      background: var(--surface-3); color: #cbd5e1; font-size: 11.5px; font-weight: 700;
+      cursor: pointer; transition: border-color .14s ease, color .14s ease;
+    }
+    .adv-toggle-btn:hover { border-color: rgba(148, 163, 184, 0.45); color: #fff; }
+    .adv-dot {
+      display: inline-flex; align-items: center; gap: 5px; font-size: 10.5px; font-weight: 700; color: #60a5fa;
+    }
+    .adv-dot-bullet { width: 7px; height: 7px; border-radius: 999px; background: #3b82f6; }
+    .adv-panel {
+      display: flex; flex-direction: column; gap: 10px; padding: 11px 12px;
+      border-radius: 11px; background: var(--surface-3); border: 1px solid var(--border);
+    }
+    .send-grid { display: grid; grid-template-columns: repeat(auto-fit, minmax(190px, 1fr)); gap: 10px; }
     .send-field label { display: block; font-size: 11px; font-weight: 600; color: #cbd5e1; margin-bottom: 4px; }
     .send-field input, .send-field select {
       width: 100%; padding: 7px 10px; border-radius: 9px;
@@ -2889,9 +3003,12 @@ MONITOR_PAGE_HTML = r"""<!doctype html>
     }
     .send-field input:focus, .send-field select:focus { border-color: var(--blue); }
     .send-field input:disabled { opacity: 0.55; }
+    .send-bottom-dock {
+      margin-top: auto; display: flex; flex-direction: column; gap: 8px; padding-top: 8px;
+      border-top: 1px solid rgba(148, 163, 184, 0.14);
+    }
     .send-footer {
       display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between; gap: 10px;
-      padding-top: 8px; border-top: 1px solid rgba(148, 163, 184, 0.12);
     }
     .send-target-info { font-size: 12px; color: var(--muted); }
     .send-target-info strong { color: #f8fafc; }
@@ -3040,109 +3157,135 @@ MONITOR_PAGE_HTML = r"""<!doctype html>
 
         <div id="globalError" class="banner err hidden"></div>
 
-        <!-- SUB-TAB 1: AUFTRÄGE (INTEGRIERTER HEADER + AUSWAHL + DIREKTVERSAND) -->
+        <!-- SUB-TAB 1: AUFTRÄGE (2-SPALTEN-LAYOUT: LINKS QUELLE & AUFTRAG · RECHTS ZIEL, TEILE & SENDEN) -->
         <section id="panelOrders">
-          <!-- Projekt- & Slicer-Header ganz oben -->
-          <div class="proj-hdr-card">
-            <div class="proj-hdr-top">
-              <div id="hdrMetaPills" class="proj-pills">
-                <span class="s-pill warn">Noch keine Platte geslicet</span>
+          <div class="orders-workspace">
+            <!-- LINKE SPALTE: Erfasste Druckplatte(n) + Auftragsliste -->
+            <div class="orders-col-left">
+              <div class="proj-hdr-card">
+                <div class="proj-hdr-top">
+                  <span id="hdrPlatesTitle" class="proj-hdr-title">Erfasste Druckplatte(n)</span>
+                  <div class="proj-hdr-actions">
+                    <label class="file-pick-btn" title="G-Code oder .gcode.3mf manuell hinzufügen">
+                      + G-Code wählen
+                      <input id="hdrManualGcodeInput" type="file" accept=".gcode,.gco,.bgcode,.3mf" style="display:none;" />
+                    </label>
+                    <label class="file-pick-btn" title="Orca Projekt-.3mf manuell wählen">
+                      Projekt-.3mf
+                      <input id="hdrManualProjInput" type="file" accept=".3mf" style="display:none;" />
+                    </label>
+                    <button id="hdrClearPlatesBtn" type="button" class="hdr-link-btn hidden">Alle verwerfen</button>
+                  </div>
+                </div>
+
+                <div id="hdrPlatesBox" class="hdr-plates-list">
+                  <div id="hdrPlatesRows"></div>
+                </div>
+
+                <div class="hdr-proj-row">
+                  <label class="hdr-proj-chk">
+                    <input id="hdrIncludeProjChk" type="checkbox" checked />
+                    <span>Projekt-.3mf mitsenden (Modell/CAD + Profil-Steckbrief)</span>
+                  </label>
+                  <div style="display:flex;align-items:center;gap:6px;">
+                    <span id="hdrProjStatus" style="font-size:10.5px;color:var(--muted);">Prüfe Projekt-.3mf…</span>
+                    <button id="hdrClearManualProjBtn" type="button" class="hdr-link-btn hidden">Zurücksetzen</button>
+                  </div>
+                </div>
               </div>
-              <div class="proj-hdr-actions">
-                <label class="file-pick-btn" title="G-Code oder .gcode.3mf manuell hinzufügen">
-                  📄 G-Code wählen
-                  <input id="hdrManualGcodeInput" type="file" accept=".gcode,.gco,.bgcode,.3mf" style="display:none;" />
-                </label>
-                <label class="file-pick-btn" title="Orca Projekt-.3mf manuell wählen">
-                  📦 Projekt-.3mf
-                  <input id="hdrManualProjInput" type="file" accept=".3mf" style="display:none;" />
-                </label>
+
+              <div class="orders-list-card">
+                <div class="orders-toolbar">
+                  <input id="orderSearch" type="text" class="search-input" placeholder="Auftrag suchen (Nr., Titel, Kunde, Drucker)…" />
+                  <div class="filter-group">
+                    <button type="button" class="filter-pill active" data-ofilter="all" id="ofAll">Alle</button>
+                    <button type="button" class="filter-pill" data-ofilter="active" id="ofActive">Aktiv</button>
+                    <button type="button" class="filter-pill" data-ofilter="open" id="ofOpen">Offen</button>
+                  </div>
+                </div>
+                <div id="ordersContent"></div>
               </div>
             </div>
 
-            <div id="hdrPlatesBox" class="hdr-plates-list hidden">
-              <div class="hdr-plates-top">
-                <span id="hdrPlatesTitle">Erfasste Druckplatten</span>
-                <button id="hdrClearPlatesBtn" type="button" class="hdr-link-btn">Alle verwerfen</button>
+            <!-- RECHTE SPALTE: Ziel, Teile-Zuordnung, Erweiterte Optionen & Senden -->
+            <div id="sendDockCard" class="send-dock-card">
+              <div class="send-order-head">
+                <div id="inlineOrderHeaderTitle" class="send-order-title">Bitte links einen Auftrag auswählen</div>
+                <div id="inlineOrderHeaderSub" class="send-order-sub">Wähle einen Auftrag aus der Liste, um Ziel &amp; Teile-Zuordnung zu konfigurieren.</div>
               </div>
-              <div id="hdrPlatesRows"></div>
-            </div>
 
-            <div class="hdr-proj-row">
-              <label class="hdr-proj-chk">
-                <input id="hdrIncludeProjChk" type="checkbox" checked />
-                <span>Projekt-.3mf mitsenden (Modell / CAD Daten + Profil-Steckbrief)</span>
-              </label>
-              <div style="display:flex;align-items:center;gap:6px;">
-                <span id="hdrProjStatus" style="font-size:11px;color:var(--muted);">Prüfe Projekt-.3mf…</span>
-                <button id="hdrClearManualProjBtn" type="button" class="hdr-link-btn hidden">Zurücksetzen</button>
-              </div>
-            </div>
-          </div>
-
-          <div class="orders-toolbar" style="margin-bottom: 12px;">
-            <input id="orderSearch" type="text" class="search-input" placeholder="Auftrag suchen (Nummer, Titel, Kunde, Drucker, Material)…" />
-            <div class="filter-group">
-              <button type="button" class="filter-pill active" data-ofilter="all" id="ofAll">Alle</button>
-              <button type="button" class="filter-pill" data-ofilter="active" id="ofActive">Aktiv</button>
-              <button type="button" class="filter-pill" data-ofilter="open" id="ofOpen">Offen</button>
-            </div>
-          </div>
-
-          <div id="ordersContent"></div>
-
-          <!-- Integrierte Sende-Leiste unten -->
-          <div id="sendDockCard" class="send-dock-card">
-            <div class="send-grid">
+              <!-- Ziel-Umschalter (Segmented Control) -->
               <div class="send-field">
-                <label for="inlineUploadTargetSelect">Ziel in ForgeBase</label>
-                <select id="inlineUploadTargetSelect">
-                  <option value="single_slices">Einzel-Slices (1-Stück-Kalkulation)</option>
-                  <option value="production_plates">Fertigungsplatten (finale Druckplatte)</option>
-                </select>
+                <label>Ziel in ForgeBase</label>
+                <input id="inlineUploadTargetSelect" type="hidden" value="single_slices" />
+                <div class="seg-control" role="group" aria-label="Ziel in ForgeBase">
+                  <button id="segTargetSingle" type="button" class="seg-btn active" data-upload-target="single_slices">
+                    Einzel-Slices (Kalkulation)
+                  </button>
+                  <button id="segTargetPlates" type="button" class="seg-btn" data-upload-target="production_plates">
+                    Fertigungsplatten (Druck)
+                  </button>
+                </div>
               </div>
+
+              <div id="inlineTargetOverrideHint" class="banner hidden"></div>
+
+              <!-- Positions-Zuordnung im Fokus -->
               <div id="inlinePosFieldWrap" class="send-field">
                 <label for="inlinePosSelect">Position im Auftrag</label>
                 <select id="inlinePosSelect"></select>
               </div>
-              <div class="send-field">
-                <label for="inlineFolderSelect">Ziel-Ordner (Modell / CAD Daten)</label>
-                <select id="inlineFolderSelect"></select>
+
+              <div id="inlinePlatePosWrap" class="send-field hidden">
+                <label>Teile auf dieser Platte (Quell-Positionen)</label>
+                <div id="inlinePlatePosRows" class="plate-pos-list"></div>
               </div>
-              <div class="send-field">
-                <label for="inlineNoteInput">Notiz / Revision (optional)</label>
-                <input id="inlineNoteInput" type="text" placeholder="z. B. Platte 1, 0.2mm PLA…" />
+
+              <!-- Ausklappbare Erweiterte Optionen (standardmäßig zugeklappt) -->
+              <div>
+                <button id="inlineAdvToggleBtn" type="button" class="adv-toggle-btn" aria-expanded="false">
+                  <span id="inlineAdvToggleLabel">▸ Erweiterte Optionen (Dateiname, Ordner, Notizen, Revision)</span>
+                  <span id="inlineAdvActiveDot" class="adv-dot hidden">
+                    <span class="adv-dot-bullet"></span>
+                    <span id="inlineAdvActiveText">Aktiv</span>
+                  </span>
+                </button>
+                <div id="inlineAdvPanel" class="adv-panel hidden" style="margin-top:8px;">
+                  <div id="inlineSingleRow" class="send-grid">
+                    <div class="send-field">
+                      <label for="inlineFilenameInput">Dateiname</label>
+                      <input id="inlineFilenameInput" type="text" placeholder="druckjob.gcode" />
+                    </div>
+                    <div id="inlineReplaceWrap" class="send-field">
+                      <label for="inlineReplaceSelect">Bestehende Datei ersetzen (optional · Rev. +1)</label>
+                      <select id="inlineReplaceSelect"></select>
+                    </div>
+                  </div>
+                  <div class="send-grid">
+                    <div class="send-field">
+                      <label for="inlineFolderSelect">Ziel-Ordner (Modell / CAD Daten)</label>
+                      <select id="inlineFolderSelect"></select>
+                    </div>
+                    <div class="send-field">
+                      <label for="inlineNoteInput">Notiz / Revision (optional)</label>
+                      <input id="inlineNoteInput" type="text" placeholder="z. B. Platte 1, 0.2mm PLA…" />
+                    </div>
+                  </div>
+                  <div id="inlineNewFolderWrap" class="send-field hidden">
+                    <label for="inlineNewFolderInput">Neuer Modell-Ordner (wird direkt angelegt)</label>
+                    <input id="inlineNewFolderInput" type="text" placeholder="z. B. Raumschiff, Elinea, Baugruppe A…" />
+                  </div>
+                </div>
               </div>
-            </div>
-            <div id="inlineTargetOverrideHint" class="banner hidden" style="margin-top:6px;"></div>
 
-            <div id="inlinePlatePosWrap" class="send-field hidden" style="margin-top:8px;">
-              <label>Teile auf dieser Platte (Quell-Positionen)</label>
-              <div id="inlinePlatePosRows" style="display:flex;flex-direction:column;gap:6px;margin-top:4px;max-height:170px;overflow-y:auto;padding:8px;border-radius:10px;background:rgba(15,23,42,0.55);border:1px solid rgba(148,163,184,0.2);"></div>
-            </div>
-
-            <div id="inlineNewFolderWrap" class="send-field hidden">
-              <label for="inlineNewFolderInput">Neuer Modell-Ordner (wird direkt angelegt)</label>
-              <input id="inlineNewFolderInput" type="text" placeholder="z. B. Raumschiff, Elinea, Baugruppe A…" />
-            </div>
-
-            <div id="inlineSingleRow" class="send-grid hidden">
-              <div class="send-field">
-                <label for="inlineFilenameInput">Dateiname (Einzel-Slice / Fertigungsplatte)</label>
-                <input id="inlineFilenameInput" type="text" placeholder="druckjob.gcode" />
+              <!-- Fixierter Footer am unteren Rand der rechten Spalte -->
+              <div class="send-bottom-dock">
+                <div id="inlineSendBanner" class="banner hidden"></div>
+                <div class="send-footer">
+                  <div id="inlineTargetInfo" class="send-target-info">Klicke links einen Auftrag an, um ihn auszuwählen.</div>
+                  <button id="inlineSendBtn" type="button" class="send-primary-btn" disabled>⚡ An diesen Auftrag senden</button>
+                </div>
               </div>
-              <div id="inlineReplaceWrap" class="send-field hidden">
-                <label for="inlineReplaceSelect">Bestehende Datei ersetzen (optional · Rev. +1)</label>
-                <select id="inlineReplaceSelect"></select>
-              </div>
-            </div>
-
-            <div id="inlineSendBanner" class="banner hidden"></div>
-            <div id="inlineProfileBox" class="banner ok hidden"></div>
-
-            <div class="send-footer">
-              <div id="inlineTargetInfo" class="send-target-info">Klicke oben einen Auftrag an, um ihn auszuwählen.</div>
-              <button id="inlineSendBtn" type="button" class="send-primary-btn" disabled>⚡ An diesen Auftrag senden</button>
             </div>
           </div>
         </section>
@@ -3416,15 +3559,90 @@ MONITOR_PAGE_HTML = r"""<!doctype html>
       if ($("inlineNewFolderWrap")) $("inlineNewFolderWrap").classList.toggle("hidden", !wantProj || !isNew);
     }
 
+    function syncInlineAdvIndicator() {
+      const dot = $("inlineAdvActiveDot");
+      const txt = $("inlineAdvActiveText");
+      if (!dot) return;
+      const repVal = $("inlineReplaceSelect") ? ($("inlineReplaceSelect").value || "") : "";
+      const fldVal = $("inlineFolderSelect") ? ($("inlineFolderSelect").value || "") : "";
+      const noteVal = $("inlineNoteInput") ? ($("inlineNoteInput").value || "").trim() : "";
+      const activeParts = [];
+      if (repVal) activeParts.push("Ersetzen");
+      if (fldVal) activeParts.push("Ordner");
+      if (noteVal) activeParts.push("Notiz");
+      if (activeParts.length > 0) {
+        if (txt) txt.textContent = activeParts.join(" · ");
+        dot.classList.remove("hidden");
+      } else {
+        dot.classList.add("hidden");
+      }
+    }
+
+    function populateInlineReplaceSelect(order, targetMode) {
+      const repSel = $("inlineReplaceSelect");
+      if (!repSel) return;
+      const isPlates = targetMode === "production_plates";
+      repSel.innerHTML = "";
+      const optNewFile = document.createElement("option");
+      optNewFile.value = "";
+      optNewFile.textContent = isPlates
+        ? "— Als neue Fertigungsplatte anlegen (Rev. 1) —"
+        : "— Als neuen Einzel-Slice anlegen (Rev. 1) —";
+      repSel.appendChild(optNewFile);
+
+      const list = order
+        ? (isPlates
+            ? (Array.isArray(order.production_plate_files) ? order.production_plate_files : [])
+            : (Array.isArray(order.manufacturing_files) ? order.manufacturing_files : []))
+        : [];
+      list.forEach((mf) => {
+        const opt = document.createElement("option");
+        opt.value = String(mf.id);
+        const rev = Number(mf.revision || 1);
+        opt.textContent = `↻ ${mf.original_name} (Rev. ${rev} → ${rev + 1})`;
+        repSel.appendChild(opt);
+      });
+      repSel.value = "";
+      syncInlineAdvIndicator();
+    }
+
+    function setInlineUploadTarget(nextTarget, orderOverride) {
+      const normalized = nextTarget === "production_plates" ? "production_plates" : "single_slices";
+      if ($("inlineUploadTargetSelect")) $("inlineUploadTargetSelect").value = normalized;
+      if ($("segTargetSingle")) $("segTargetSingle").classList.toggle("active", normalized === "single_slices");
+      if ($("segTargetPlates")) $("segTargetPlates").classList.toggle("active", normalized === "production_plates");
+      const order = orderOverride !== undefined
+        ? orderOverride
+        : ((state.orders || []).find((o) => o.id === selectedOrderId) || null);
+      populateInlineReplaceSelect(order, normalized);
+      syncInlineTargetHint();
+      syncInlineSendBar();
+    }
+
     function syncInlineSendBar() {
       const chosen = getSelectedPlatesInline();
       const multi = chosen.length > 1;
       const single = chosen.length === 1 ? chosen[0] : null;
       const order = (state.orders || []).find((o) => o.id === selectedOrderId) || null;
+      const targetVal = $("inlineUploadTargetSelect") ? ($("inlineUploadTargetSelect").value || "single_slices") : "single_slices";
 
-      if ($("inlineSingleRow")) {
-        $("inlineSingleRow").classList.toggle("hidden", !single);
+      // Header der rechten Spalte
+      const hdrTitle = $("inlineOrderHeaderTitle");
+      const hdrSub = $("inlineOrderHeaderSub");
+      if (hdrTitle && hdrSub) {
+        if (!order) {
+          hdrTitle.textContent = "Bitte links einen Auftrag auswählen";
+          hdrSub.textContent = "Wähle einen Auftrag aus der Liste, um Ziel & Teile-Zuordnung zu konfigurieren.";
+        } else {
+          hdrTitle.textContent = `Gewählter Auftrag: ${order.order_number} — ${order.title}`;
+          const subBits = [];
+          if (order.customer_name) subBits.push(`Kunde: ${order.customer_name}`);
+          if (order.positions_count) subBits.push(`${order.positions_count} Pos.`);
+          subBits.push(order.device_name ? `Drucker: ${order.device_name}` : "Drucker: Nicht geplant");
+          hdrSub.textContent = subBits.join(" · ");
+        }
       }
+
       if ($("inlineFilenameInput")) {
         $("inlineFilenameInput").disabled = multi;
         if (single && !$("inlineFilenameInput").matches(":focus") && !$("inlineFilenameInput").value) {
@@ -3433,9 +3651,8 @@ MONITOR_PAGE_HTML = r"""<!doctype html>
           $("inlineFilenameInput").value = "";
         }
       }
-      if ($("inlineReplaceWrap") && order) {
-        const mfgFiles = Array.isArray(order.manufacturing_files) ? order.manufacturing_files : [];
-        $("inlineReplaceWrap").classList.toggle("hidden", multi || mfgFiles.length === 0);
+      if ($("inlineReplaceWrap")) {
+        $("inlineReplaceWrap").classList.toggle("hidden", multi);
       }
 
       const targetInfo = $("inlineTargetInfo");
@@ -3443,12 +3660,18 @@ MONITOR_PAGE_HTML = r"""<!doctype html>
         if (!state.logged_in) {
           targetInfo.textContent = "Bitte zuerst unter Konfiguration bei ForgeBase anmelden.";
         } else if (!order) {
-          targetInfo.textContent = "Klicke oben einen Auftrag an, um ihn auszuwählen.";
+          targetInfo.textContent = "Klicke links einen Auftrag an, um ihn auszuwählen.";
         } else if (chosen.length === 0) {
-          targetInfo.innerHTML = `Ausgewählt: <strong>${order.order_number} — ${order.title}</strong> · Bitte zuerst in Orca slicen (oder oben G-Code wählen).`;
+          targetInfo.textContent = "Bitte zuerst in Orca slicen oder links + G-Code wählen.";
         } else {
           const plateTxt = chosen.length > 1 ? `${chosen.length} Platten` : (single.filename || "1 Platte");
-          targetInfo.innerHTML = `Ziel: <strong>${order.order_number} — ${order.title}</strong> · Bereit: ${plateTxt}`;
+          const totalParts = targetVal === "production_plates"
+            ? collectInlinePlatePositionAllocations().reduce((s, a) => s + Number(a.quantity || 0), 0)
+            : 0;
+          const partsTxt = targetVal === "production_plates" && totalParts > 0
+            ? ` · ${totalParts} ${totalParts === 1 ? "Teil" : "Teile"}`
+            : "";
+          targetInfo.innerHTML = `Bereit: <strong>${plateTxt}</strong>${partsTxt}`;
         }
       }
 
@@ -3465,6 +3688,7 @@ MONITOR_PAGE_HTML = r"""<!doctype html>
         }
       }
       syncInlineFolderUi();
+      syncInlineAdvIndicator();
     }
 
     function populateInlineOrderOptions(order, forceReset) {
@@ -3519,33 +3743,12 @@ MONITOR_PAGE_HTML = r"""<!doctype html>
         fldSel.value = "";
       }
 
-      const repSel = $("inlineReplaceSelect");
-      if (repSel) {
-        repSel.innerHTML = "";
-        const optNewFile = document.createElement("option");
-        optNewFile.value = "";
-        optNewFile.textContent = "— Als neue Fertigungsdatei anlegen (Rev. 1) —";
-        repSel.appendChild(optNewFile);
-        const mfgFiles = (order && Array.isArray(order.manufacturing_files)) ? order.manufacturing_files : [];
-        mfgFiles.forEach((mf) => {
-          const opt = document.createElement("option");
-          opt.value = String(mf.id);
-          const rev = Number(mf.revision || 1);
-          opt.textContent = `↻ ${mf.original_name} (Rev. ${rev} → ${rev + 1})`;
-          repSel.appendChild(opt);
-        });
-        repSel.value = "";
-      }
-      const targetSel = $("inlineUploadTargetSelect");
-      if (targetSel) {
-        targetSel.value =
-          order && order.orca_upload_target === "production_plates"
-            ? "production_plates"
-            : "single_slices";
-      }
+      const defaultTarget =
+        order && order.orca_upload_target === "production_plates"
+          ? "production_plates"
+          : "single_slices";
       renderInlinePlatePositions(order);
-      syncInlineTargetHint();
-      syncInlineSendBar();
+      setInlineUploadTarget(defaultTarget, order);
     }
 
     function renderInlinePlatePositions(order) {
@@ -3563,35 +3766,36 @@ MONITOR_PAGE_HTML = r"""<!doctype html>
       }
       allPos.forEach((p, idx) => {
         const row = document.createElement("div");
-        row.style.display = "flex";
-        row.style.alignItems = "center";
-        row.style.justifyContent = "space-between";
-        row.style.gap = "8px";
-        row.style.padding = "4px 6px";
-        row.style.borderRadius = "8px";
-        row.style.background = "rgba(30,41,59,0.65)";
+        row.className = "plate-pos-row";
 
-        const lbl = document.createElement("span");
-        lbl.style.fontSize = "12px";
-        lbl.style.color = "#e2e8f0";
-        lbl.style.overflow = "hidden";
-        lbl.style.textOverflow = "ellipsis";
-        lbl.style.whiteSpace = "nowrap";
+        const info = document.createElement("div");
+        info.className = "plate-pos-info";
         const num = "Pos. " + String(idx + 1).padStart(2, "0");
-        const qtyHint = p && p.quantity ? ` (Soll: ${Number(p.quantity)})` : "";
-        lbl.textContent = `${num} · ${p.title || "Position"}${qtyHint}`;
-        lbl.title = lbl.textContent;
+        const badge = document.createElement("span");
+        badge.className = "plate-pos-badge";
+        badge.textContent = num;
 
-        const right = document.createElement("div");
-        right.style.display = "flex";
-        right.style.alignItems = "center";
-        right.style.gap = "6px";
-        right.style.flexShrink = "0";
+        const txt = document.createElement("span");
+        txt.className = "plate-pos-text";
+        const soll = Math.max(1, Number(p && p.quantity) || 1);
+        const ist = Math.max(0, Number(p && p.produced_quantity) || 0);
+        const metaSpan = document.createElement("span");
+        metaSpan.className = "plate-pos-meta";
+        metaSpan.textContent = ` (Soll: ${soll} Stk. · ${ist}/${soll} fertig)`;
+        txt.appendChild(document.createTextNode(p.title || "Position"));
+        txt.appendChild(metaSpan);
+        txt.title = `${num} · ${p.title || "Position"} (Soll: ${soll} Stk. · ${ist}/${soll} fertig)`;
 
-        const qtyLbl = document.createElement("span");
-        qtyLbl.style.fontSize = "11px";
-        qtyLbl.style.color = "#94a3b8";
-        qtyLbl.textContent = "Anzahl Teile:";
+        info.appendChild(badge);
+        info.appendChild(txt);
+
+        const stepper = document.createElement("div");
+        stepper.className = "qty-stepper";
+
+        const minusBtn = document.createElement("button");
+        minusBtn.type = "button";
+        minusBtn.className = "qty-step-btn";
+        minusBtn.textContent = "−";
 
         const inp = document.createElement("input");
         inp.type = "number";
@@ -3599,16 +3803,31 @@ MONITOR_PAGE_HTML = r"""<!doctype html>
         inp.step = "1";
         inp.value = "0";
         inp.dataset.posId = String(p.id || "");
-        inp.className = "inline-plate-pos-qty";
-        inp.style.width = "64px";
-        inp.style.padding = "4px 6px";
-        inp.style.textAlign = "center";
-        inp.style.fontWeight = "700";
+        inp.className = "inline-plate-pos-qty qty-step-inp";
 
-        right.appendChild(qtyLbl);
-        right.appendChild(inp);
-        row.appendChild(lbl);
-        row.appendChild(right);
+        const plusBtn = document.createElement("button");
+        plusBtn.type = "button";
+        plusBtn.className = "qty-step-btn";
+        plusBtn.textContent = "+";
+
+        minusBtn.addEventListener("click", () => {
+          const cur = Math.max(0, Math.round(Number(inp.value) || 0));
+          inp.value = String(Math.max(0, cur - 1));
+          syncInlineSendBar();
+        });
+        plusBtn.addEventListener("click", () => {
+          const cur = Math.max(0, Math.round(Number(inp.value) || 0));
+          inp.value = String(cur + 1);
+          syncInlineSendBar();
+        });
+        inp.addEventListener("input", syncInlineSendBar);
+
+        stepper.appendChild(minusBtn);
+        stepper.appendChild(inp);
+        stepper.appendChild(plusBtn);
+
+        row.appendChild(info);
+        row.appendChild(stepper);
         wrap.appendChild(row);
       });
     }
@@ -3662,71 +3881,23 @@ MONITOR_PAGE_HTML = r"""<!doctype html>
         }
       }
 
-      const pillsEl = $("hdrMetaPills");
-      if (pillsEl) {
-        pillsEl.innerHTML = "";
-        const addPill = (txt, cls) => {
-          const s = el("span", "s-pill" + (cls ? (" " + cls) : ""), txt);
-          pillsEl.appendChild(s);
-        };
-        const fmtSec = (sec) => {
-          sec = Math.max(0, Math.round(sec || 0));
-          if (!sec) return "";
-          const d = Math.floor(sec / 86400);
-          const h = Math.floor((sec % 86400) / 3600);
-          const m = Math.floor((sec % 3600) / 60);
-          const parts = [];
-          if (d) parts.push(`${d}d`);
-          if (h) parts.push(`${h}h`);
-          if (m || (!d && !h)) parts.push(`${m}m`);
-          return parts.join(" ");
-        };
-        if (capturedPlates.length > 1) {
-          let totalSize = 0;
-          let totalWeight = 0;
-          let totalSec = 0;
-          let printerModel = "";
-          for (const p of capturedPlates) {
-            totalSize += Number(p.size || 0);
-            const m = p.meta || {};
-            const w = Number(m.weight_g_float || parseFloat(String(m.weight_g || "0").replace(",", ".")) || 0);
-            if (!Number.isNaN(w) && w > 0) totalWeight += w;
-            const s = Number(m.print_time_sec || 0);
-            if (!Number.isNaN(s) && s > 0) totalSec += s;
-            if (!printerModel && m.printer_model) printerModel = String(m.printer_model);
-          }
-          addPill(`${capturedPlates.length} Platten (Gesamt)`, "ok");
-          if (totalSize > 0) addPill(fmtBytes(totalSize));
-          const totalTimeStr = fmtSec(totalSec) || (state.captured && state.captured.total_print_time) || "";
-          if (totalTimeStr) addPill("⏱ " + totalTimeStr);
-          if (totalWeight > 0) addPill("⚖ " + totalWeight.toFixed(2) + " g");
-          if (printerModel) addPill(printerModel);
-        } else if (capturedPlates.length === 1) {
-          const single = capturedPlates[0];
-          addPill("1 Platte · " + (single.filename || "druckjob.gcode"), "ok");
-          if (single.size) addPill(fmtBytes(single.size));
-          if (single.meta && single.meta.print_time) addPill("⏱ " + single.meta.print_time);
-          if (single.meta && single.meta.weight_g) addPill("⚖ " + single.meta.weight_g + " g");
-          if (single.meta && single.meta.printer_model) addPill(single.meta.printer_model);
-          if (single.sent_to) addPill("✓ " + single.sent_to, "ok");
-        } else {
-          addPill("Noch keine Platte geslicet", "warn");
-          pillsEl.appendChild(el("span", "", "Bitte in OrcaSlicer slicen oder rechts G-Code wählen."));
-        }
-      }
+      const clearBtn = $("hdrClearPlatesBtn");
+      if (clearBtn) clearBtn.classList.toggle("hidden", capturedPlates.length === 0);
 
-      const platesBox = $("hdrPlatesBox");
       const platesRows = $("hdrPlatesRows");
-      if (platesBox && platesRows) {
-        if (capturedPlates.length === 0) {
-          platesBox.classList.add("hidden");
-        } else {
-          platesBox.classList.remove("hidden");
-          const chosenCount = getSelectedPlatesInline().length;
+      if (platesRows) {
+        const chosenCount = getSelectedPlatesInline().length;
+        if ($("hdrPlatesTitle")) {
           $("hdrPlatesTitle").textContent = capturedPlates.length > 1
-            ? `Erfasste Druckplatten (${chosenCount}/${capturedPlates.length} ausgewählt)`
-            : "Erfasste Druckplatte";
-          platesRows.innerHTML = "";
+            ? `Erfasste Druckplatten (${chosenCount}/${capturedPlates.length})`
+            : "Erfasste Druckplatte(n)";
+        }
+        platesRows.innerHTML = "";
+        if (capturedPlates.length === 0) {
+          platesRows.appendChild(
+            el("div", "hdr-plates-empty", "Noch keine Platte geslicet – in OrcaSlicer slicen oder oben „+ G-Code wählen“.")
+          );
+        } else {
           capturedPlates.forEach((p) => {
             const row = el("div", "hdr-plate-row");
             const lbl = el("label", "hdr-plate-left");
@@ -3739,18 +3910,25 @@ MONITOR_PAGE_HTML = r"""<!doctype html>
               renderProjectHeader();
             });
             lbl.appendChild(chk);
-            lbl.appendChild(el("span", "", p.plate_label || `Platte ${p.plate_index || "?"}`));
-            const fn = el("span", "hdr-plate-fname", p.filename || "");
-            fn.title = p.filename || "";
-            lbl.appendChild(fn);
-            row.appendChild(lbl);
 
-            const right = el("span", "hdr-plate-right");
-            const bits = [];
-            if (p.meta && p.meta.weight_g) bits.push(`${p.meta.weight_g} g`);
-            if (p.meta && p.meta.print_time) bits.push(p.meta.print_time);
-            if (p.sent_to) bits.push(`✓ ${p.sent_to}`);
-            right.appendChild(document.createTextNode(bits.join(" · ")));
+            const info = el("div", "hdr-plate-info");
+            const fn = el("div", "hdr-plate-fname", p.filename || p.plate_label || "druckjob.gcode");
+            fn.title = p.filename || "";
+            info.appendChild(fn);
+
+            const metaBits = [];
+            if (p.meta && p.meta.printer_model) metaBits.push(String(p.meta.printer_model));
+            if (p.meta && p.meta.print_time) metaBits.push(String(p.meta.print_time));
+            if (p.meta && p.meta.weight_g) metaBits.push(`${p.meta.weight_g} g`);
+            if (p.size) metaBits.push(fmtBytes(p.size));
+            if (p.sent_to) metaBits.push(`✓ ${p.sent_to}`);
+            if (metaBits.length > 0) {
+              const sub = el("div", "hdr-plate-sub", metaBits.join(" · "));
+              sub.title = metaBits.join(" · ");
+              info.appendChild(sub);
+            }
+            lbl.appendChild(info);
+            row.appendChild(lbl);
 
             const rm = el("button", "hdr-plate-rm", "×");
             rm.type = "button";
@@ -3759,8 +3937,7 @@ MONITOR_PAGE_HTML = r"""<!doctype html>
               selectedPlateKeys.delete(p.plate_key);
               if (window.orca) orca.postMessage({ type: "remove_plate", plate_key: p.plate_key });
             });
-            right.appendChild(rm);
-            row.appendChild(right);
+            row.appendChild(rm);
             platesRows.appendChild(row);
           });
         }
@@ -3826,10 +4003,29 @@ MONITOR_PAGE_HTML = r"""<!doctype html>
       });
     }
 
-    if ($("inlineFolderSelect")) $("inlineFolderSelect").addEventListener("change", syncInlineFolderUi);
+    if ($("inlineFolderSelect")) $("inlineFolderSelect").addEventListener("change", () => { syncInlineFolderUi(); syncInlineAdvIndicator(); });
+    if ($("inlineReplaceSelect")) $("inlineReplaceSelect").addEventListener("change", syncInlineAdvIndicator);
+    if ($("inlineNoteInput")) $("inlineNoteInput").addEventListener("input", syncInlineAdvIndicator);
     if ($("hdrIncludeProjChk")) $("hdrIncludeProjChk").addEventListener("change", syncInlineFolderUi);
-    if ($("inlineFilenameInput")) $("inlineFilenameInput").addEventListener("input", syncInlineTargetHint);
-    if ($("inlineUploadTargetSelect")) $("inlineUploadTargetSelect").addEventListener("change", syncInlineTargetHint);
+    if ($("inlineFilenameInput")) $("inlineFilenameInput").addEventListener("input", () => { syncInlineTargetHint(); syncInlineSendBar(); });
+    document.querySelectorAll("[data-upload-target]").forEach((btn) => {
+      btn.addEventListener("click", () => {
+        setInlineUploadTarget(btn.dataset.uploadTarget);
+      });
+    });
+    if ($("inlineAdvToggleBtn")) {
+      $("inlineAdvToggleBtn").addEventListener("click", () => {
+        const panel = $("inlineAdvPanel");
+        const lbl = $("inlineAdvToggleLabel");
+        if (!panel) return;
+        const willOpen = panel.classList.contains("hidden");
+        panel.classList.toggle("hidden", !willOpen);
+        $("inlineAdvToggleBtn").setAttribute("aria-expanded", willOpen ? "true" : "false");
+        if (lbl) {
+          lbl.textContent = (willOpen ? "▾ " : "▸ ") + "Erweiterte Optionen (Dateiname, Ordner, Notizen, Revision)";
+        }
+      });
+    }
 
     if ($("inlineSendBtn")) {
       $("inlineSendBtn").addEventListener("click", () => {
@@ -3889,7 +4085,7 @@ MONITOR_PAGE_HTML = r"""<!doctype html>
           position_allocations: isProdPlateSend ? collectInlinePlatePositionAllocations() : [],
           folder_id: isProdPlateSend ? "" : folderId,
           new_folder_name: isProdPlateSend ? "" : newFolderName,
-          replace_file_id: isProdPlateSend ? "" : replaceFileId,
+          replace_file_id: replaceFileId,
           include_project: effectiveWantProj,
           plate_keys: chosen.map((p) => p.plate_key),
           filename: chosen.length === 1 && $("inlineFilenameInput") ? ($("inlineFilenameInput").value || "").trim() : "",
@@ -4129,12 +4325,26 @@ MONITOR_PAGE_HTML = r"""<!doctype html>
       }
     }
 
+    const ORDER_STATUS_DE = {
+      inquiry: "Anfrage",
+      open: "Offen",
+      awaiting_confirmation: "Warten auf Bestätigung",
+      production: "Fertigung",
+      active: "Fertigung",
+      shipping: "Versand",
+      completed: "Abgeschlossen",
+      rejected: "Abgelehnt",
+      cancelled: "Storniert"
+    };
+
     function renderOrders() {
       const list = Array.isArray(state.orders) ? state.orders : [];
       $("badgeOrders").textContent = String(list.length);
       const q = ($("orderSearch").value || "").trim().toLowerCase();
       const filtered = list.filter((o) => {
-        if (orderFilter !== "all" && String(o.status || "open").toLowerCase() !== orderFilter) return false;
+        const st = String(o.status || "open").toLowerCase();
+        if (orderFilter === "active" && st !== "active" && st !== "production") return false;
+        if (orderFilter === "open" && st !== "open" && st !== "inquiry" && st !== "awaiting_confirmation") return false;
         if (!q) return true;
         const hay = `${o.order_number || ""} ${o.title || ""} ${o.customer_name || ""} ${o.device_name || ""} ${o.material_label || ""}`.toLowerCase();
         return hay.includes(q);
@@ -4143,7 +4353,7 @@ MONITOR_PAGE_HTML = r"""<!doctype html>
       const wrap = $("ordersContent");
       wrap.innerHTML = "";
       if (!state.logged_in) {
-        wrap.appendChild(el("div", "empty-box", "Bitte zuerst links unter Konfiguration bei ForgeBase anmelden."));
+        wrap.appendChild(el("div", "empty-box", "Bitte zuerst unter Konfiguration bei ForgeBase anmelden."));
         selectedOrderId = null;
         populateInlineOrderOptions(null, false);
         return;
@@ -4160,11 +4370,13 @@ MONITOR_PAGE_HTML = r"""<!doctype html>
       const grid = el("div", "orders-grid");
       filtered.forEach((o) => {
         const isSel = o.id === selectedOrderId;
-        const card = el("div", `o-card${o.status === "active" ? " active" : ""}${isSel ? " selected" : ""}`);
+        const stLow = String(o.status || "open").toLowerCase();
+        const isProdStatus = stLow === "active" || stLow === "production";
+        const statusDe = ORDER_STATUS_DE[stLow] || o.status_label || o.status;
+        const card = el("div", `o-card${isProdStatus ? " active" : ""}${isSel ? " selected" : ""}`);
         card.addEventListener("click", () => {
           selectedOrderId = o.id;
           if ($("inlineSendBanner")) $("inlineSendBanner").classList.add("hidden");
-          if ($("inlineProfileBox")) $("inlineProfileBox").classList.add("hidden");
           renderOrders();
         });
         const head = el("div", "o-head");
@@ -4174,7 +4386,7 @@ MONITOR_PAGE_HTML = r"""<!doctype html>
         head.appendChild(left);
         const rightBadges = el("div", "p-badges");
         if (isSel) rightBadges.appendChild(el("span", "o-sel-badge", "✓ Ausgewählt"));
-        rightBadges.appendChild(el("span", `st-pill ${o.status === "active" ? "printing" : "ready"}`, o.status_label || o.status));
+        rightBadges.appendChild(el("span", `st-pill ${isProdStatus ? "printing" : "ready"}`, statusDe));
         head.appendChild(rightBadges);
         card.appendChild(head);
 
@@ -4236,17 +4448,16 @@ MONITOR_PAGE_HTML = r"""<!doctype html>
         if (msg.project !== undefined) state.project_summary = msg.project;
         renderProjectHeader();
         const banner = $("inlineSendBanner");
-        const profBox = $("inlineProfileBox");
         if (msg.error && banner) {
           banner.textContent = msg.error;
           banner.className = "banner err";
         } else if (msg.notice && banner) {
-          banner.textContent = msg.notice;
+          const combinedNotice =
+            msg.profile_label && !String(msg.notice).includes(msg.profile_label)
+              ? `${msg.notice} · Profil: ${msg.profile_label}`
+              : msg.notice;
+          banner.textContent = combinedNotice;
           banner.className = "banner ok";
-          if (msg.profile_label && profBox) {
-            profBox.textContent = "🏷 Profil-Steckbrief: " + msg.profile_label;
-            profBox.classList.remove("hidden");
-          }
           if (msg.done && window.orca) {
             orca.postMessage({ type: "refresh_orders" });
           }
