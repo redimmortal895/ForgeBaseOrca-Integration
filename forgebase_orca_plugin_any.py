@@ -2801,11 +2801,26 @@ MONITOR_PAGE_HTML = r"""<!doctype html>
     }
     .mon-ok { color: var(--green); font-family: ui-sans-serif, system-ui, sans-serif; font-weight: 600; }
 
+    /* Einheitliches Outline-SVG-Icon-Set (14px-15px) */
+    .ico {
+      width: 14px; height: 14px; flex-shrink: 0; display: inline-block; vertical-align: -2px;
+      stroke: currentColor; stroke-width: 1.85; fill: none; stroke-linecap: round; stroke-linejoin: round;
+    }
+    .ico-sm { width: 13px; height: 13px; }
+    .ico-muted { color: var(--subtle); }
+    .lbl-ico { display: inline-flex !important; align-items: center; gap: 6px; }
+    .search-wrap { position: relative; flex: 1 1 auto; min-width: 0; }
+    .search-wrap .search-ico {
+      position: absolute; left: 10px; top: 50%; transform: translateY(-50%);
+      color: var(--subtle); pointer-events: none;
+    }
+    .search-wrap .search-input { width: 100%; padding-left: 31px; }
+
     /* Orders Sub-Tab: 2-Spalten-Workspace */
     .orders-workspace {
       display: grid;
-      grid-template-columns: minmax(320px, 45fr) minmax(380px, 55fr);
-      gap: 14px;
+      grid-template-columns: minmax(320px, 43fr) minmax(440px, 57fr);
+      gap: 16px;
       align-items: start;
     }
     @media (max-width: 920px) {
@@ -2870,7 +2885,8 @@ MONITOR_PAGE_HTML = r"""<!doctype html>
       display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between; gap: 8px;
     }
     .proj-hdr-title {
-      font-size: 12px; font-weight: 800; color: #f8fafc; letter-spacing: 0.01em;
+      font-size: 12.5px; font-weight: 800; color: #f8fafc; letter-spacing: 0.01em;
+      display: inline-flex; align-items: center; gap: 7px;
     }
     .proj-hdr-actions { display: flex; align-items: center; gap: 6px; flex-wrap: wrap; }
     .file-pick-btn {
@@ -2904,8 +2920,8 @@ MONITOR_PAGE_HTML = r"""<!doctype html>
     }
     .hdr-plate-rm:hover { color: var(--red); }
     .hdr-plates-empty {
-      padding: 10px 12px; border-radius: 9px; background: var(--surface-3); border: 1px dashed rgba(251, 191, 36, 0.4);
-      font-size: 11.5px; color: #fbbf24;
+      padding: 10px 12px; border-radius: 9px; background: rgba(245, 158, 11, 0.08); border: 1px solid rgba(251, 191, 36, 0.32);
+      font-size: 11.5px; color: #fbbf24; display: flex; align-items: center; gap: 8px;
     }
     .hdr-proj-row {
       display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between; gap: 6px;
@@ -2923,23 +2939,31 @@ MONITOR_PAGE_HTML = r"""<!doctype html>
     /* Rechte Spalte: Konfiguration & Senden */
     .send-dock-card {
       background: var(--surface); border: 1px solid rgba(59, 130, 246, 0.35);
-      border-radius: 15px; padding: 15px 16px; display: flex; flex-direction: column; gap: 12px;
-      min-height: 540px;
+      border-radius: 15px; padding: 18px 20px; display: flex; flex-direction: column; gap: 18px;
+      min-height: 550px;
     }
     .send-order-head {
-      padding-bottom: 10px; border-bottom: 1px solid rgba(148, 163, 184, 0.14);
-      display: flex; flex-direction: column; gap: 3px;
+      padding-bottom: 12px; border-bottom: 1px solid rgba(148, 163, 184, 0.14);
+      display: flex; flex-direction: column; gap: 5px;
     }
-    .send-order-title { font-size: 14px; font-weight: 800; color: #f8fafc; }
-    .send-order-sub { font-size: 11.5px; color: var(--muted); }
+    .send-order-title {
+      font-size: 14px; font-weight: 800; color: #f8fafc;
+      display: flex; align-items: center; gap: 8px;
+    }
+    .send-order-sub {
+      font-size: 11.5px; color: var(--muted);
+      display: flex; flex-wrap: wrap; align-items: center; gap: 10px;
+    }
+    .send-order-sub-item { display: inline-flex; align-items: center; gap: 4px; }
     .seg-control {
-      display: grid; grid-template-columns: 1fr 1fr; gap: 4px;
+      display: grid; grid-template-columns: 1fr 1fr; gap: 5px;
       padding: 4px; border-radius: 11px; background: var(--surface-3); border: 1px solid var(--border);
     }
     .seg-btn {
-      padding: 8px 10px; border-radius: 8px; border: 1px solid transparent;
+      padding: 9px 12px; border-radius: 8px; border: 1px solid transparent;
       background: transparent; color: var(--muted); font-size: 12px; font-weight: 700;
       cursor: pointer; transition: all .14s ease; text-align: center;
+      display: inline-flex; align-items: center; justify-content: center; gap: 7px;
     }
     .seg-btn:hover { color: #f1f5f9; }
     .seg-btn.active {
@@ -2982,35 +3006,46 @@ MONITOR_PAGE_HTML = r"""<!doctype html>
     }
     .adv-toggle-btn {
       display: flex; align-items: center; justify-content: space-between; width: 100%;
-      padding: 8px 11px; border-radius: 10px; border: 1px solid var(--border);
-      background: var(--surface-3); color: #cbd5e1; font-size: 11.5px; font-weight: 700;
+      padding: 9px 13px; border-radius: 10px; border: 1px solid var(--border);
+      background: var(--surface-3); color: #cbd5e1; font-size: 12px; font-weight: 700;
       cursor: pointer; transition: border-color .14s ease, color .14s ease;
     }
     .adv-toggle-btn:hover { border-color: rgba(148, 163, 184, 0.45); color: #fff; }
+    .adv-toggle-left { display: inline-flex; align-items: center; gap: 7px; }
     .adv-dot {
       display: inline-flex; align-items: center; gap: 5px; font-size: 10.5px; font-weight: 700; color: #60a5fa;
     }
     .adv-dot-bullet { width: 7px; height: 7px; border-radius: 999px; background: #3b82f6; }
     .adv-panel {
-      display: flex; flex-direction: column; gap: 10px; padding: 11px 12px;
-      border-radius: 11px; background: var(--surface-3); border: 1px solid var(--border);
+      display: flex; flex-direction: column; gap: 18px; padding: 18px 20px;
+      border-radius: 12px; background: var(--surface-3); border: 1px solid var(--border);
     }
-    .send-grid { display: grid; grid-template-columns: repeat(auto-fit, minmax(190px, 1fr)); gap: 10px; }
-    .send-field label { display: block; font-size: 11px; font-weight: 600; color: #cbd5e1; margin-bottom: 4px; }
+    .send-grid { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); column-gap: 20px; row-gap: 16px; }
+    @media (max-width: 640px) {
+      .send-grid { grid-template-columns: 1fr; }
+    }
+    .send-field { min-width: 0; }
+    .send-field label {
+      display: inline-flex; align-items: center; gap: 6px;
+      font-size: 11.5px; font-weight: 600; color: #cbd5e1; margin-bottom: 7px;
+    }
     .send-field input, .send-field select {
-      width: 100%; padding: 7px 10px; border-radius: 9px;
-      border: 1px solid var(--border); background: var(--surface-3); color: var(--text); font-size: 12px; outline: none;
+      width: 100%; min-width: 0; height: 38px; padding: 8px 12px; border-radius: 9px;
+      border: 1px solid var(--border); background: var(--surface-2); color: var(--text); font-size: 12px; outline: none;
     }
     .send-field input:focus, .send-field select:focus { border-color: var(--blue); }
     .send-field input:disabled { opacity: 0.55; }
     .send-bottom-dock {
-      margin-top: auto; display: flex; flex-direction: column; gap: 8px; padding-top: 8px;
+      margin-top: auto; display: flex; flex-direction: column; gap: 10px; padding-top: 14px;
       border-top: 1px solid rgba(148, 163, 184, 0.14);
     }
     .send-footer {
       display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between; gap: 10px;
     }
-    .send-target-info { font-size: 12px; color: var(--muted); }
+    .send-target-info {
+      font-size: 12px; color: var(--muted);
+      display: inline-flex; align-items: center; gap: 6px;
+    }
     .send-target-info strong { color: #f8fafc; }
     .send-primary-btn {
       padding: 9px 18px; border-radius: 10px; border: 1px solid #3b82f6;
@@ -3164,7 +3199,10 @@ MONITOR_PAGE_HTML = r"""<!doctype html>
             <div class="orders-col-left">
               <div class="proj-hdr-card">
                 <div class="proj-hdr-top">
-                  <span id="hdrPlatesTitle" class="proj-hdr-title">Erfasste Druckplatte(n)</span>
+                  <span class="proj-hdr-title">
+                    <svg class="ico ico-muted" viewBox="0 0 24 24"><path d="M22 19a2 2 0 0 1-2 2H4a2 2 0 0 1-2-2V5a2 2 0 0 1 2-2h5l2 3h9a2 2 0 0 1 2 2z"/></svg>
+                    <span id="hdrPlatesTitle">Erfasste Druckplatte(n)</span>
+                  </span>
                   <div class="proj-hdr-actions">
                     <label class="file-pick-btn" title="G-Code oder .gcode.3mf manuell hinzufügen">
                       + G-Code wählen
@@ -3185,6 +3223,7 @@ MONITOR_PAGE_HTML = r"""<!doctype html>
                 <div class="hdr-proj-row">
                   <label class="hdr-proj-chk">
                     <input id="hdrIncludeProjChk" type="checkbox" checked />
+                    <svg class="ico ico-muted" viewBox="0 0 24 24"><path d="M21 16V8a2 2 0 0 0-1-1.73l-7-4a2 2 0 0 0-2 0l-7 4A2 2 0 0 0 3 8v8a2 2 0 0 0 1 1.73l7 4a2 2 0 0 0 2 0l7-4A2 2 0 0 0 21 16z"/><polyline points="3.27 6.96 12 12.01 20.73 6.96"/><line x1="12" y1="22.08" x2="12" y2="12"/></svg>
                     <span>Projekt-.3mf mitsenden (Modell/CAD + Profil-Steckbrief)</span>
                   </label>
                   <div style="display:flex;align-items:center;gap:6px;">
@@ -3196,11 +3235,23 @@ MONITOR_PAGE_HTML = r"""<!doctype html>
 
               <div class="orders-list-card">
                 <div class="orders-toolbar">
-                  <input id="orderSearch" type="text" class="search-input" placeholder="Auftrag suchen (Nr., Titel, Kunde, Drucker)…" />
+                  <div class="search-wrap">
+                    <svg class="ico search-ico" viewBox="0 0 24 24"><circle cx="11" cy="11" r="8"/><line x1="21" y1="21" x2="16.65" y2="16.65"/></svg>
+                    <input id="orderSearch" type="text" class="search-input" placeholder="Auftrag suchen…" />
+                  </div>
                   <div class="filter-group">
-                    <button type="button" class="filter-pill active" data-ofilter="all" id="ofAll">Alle</button>
-                    <button type="button" class="filter-pill" data-ofilter="active" id="ofActive">Aktiv</button>
-                    <button type="button" class="filter-pill" data-ofilter="open" id="ofOpen">Offen</button>
+                    <button type="button" class="filter-pill active lbl-ico" data-ofilter="all" id="ofAll">
+                      <svg class="ico ico-sm" viewBox="0 0 24 24"><rect x="3" y="4" width="18" height="16" rx="2"/><line x1="7" y1="9" x2="17" y2="9"/><line x1="7" y1="13" x2="17" y2="13"/><line x1="7" y1="17" x2="13" y2="17"/></svg>
+                      <span>Alle</span>
+                    </button>
+                    <button type="button" class="filter-pill lbl-ico" data-ofilter="active" id="ofActive">
+                      <svg class="ico ico-sm" viewBox="0 0 24 24"><polygon points="13 2 3 14 12 14 11 22 21 10 12 10 13 2"/></svg>
+                      <span>Aktiv</span>
+                    </button>
+                    <button type="button" class="filter-pill lbl-ico" data-ofilter="open" id="ofOpen">
+                      <svg class="ico ico-sm" viewBox="0 0 24 24"><path d="M5 22h14"/><path d="M5 2h14"/><path d="M17 22v-4.172a2 2 0 0 0-.586-1.414L12 12l-4.414 4.414A2 2 0 0 0 7 17.828V22"/><path d="M7 2v4.172a2 2 0 0 0 .586 1.414L12 12l4.414-4.414A2 2 0 0 0 17 6.172V2"/></svg>
+                      <span>Offen</span>
+                    </button>
                   </div>
                 </div>
                 <div id="ordersContent"></div>
@@ -3210,7 +3261,10 @@ MONITOR_PAGE_HTML = r"""<!doctype html>
             <!-- RECHTE SPALTE: Ziel, Teile-Zuordnung, Erweiterte Optionen & Senden -->
             <div id="sendDockCard" class="send-dock-card">
               <div class="send-order-head">
-                <div id="inlineOrderHeaderTitle" class="send-order-title">Bitte links einen Auftrag auswählen</div>
+                <div class="send-order-title">
+                  <svg class="ico ico-muted" viewBox="0 0 24 24"><path d="M16 4h2a2 2 0 0 1 2 2v14a2 2 0 0 1-2 2H6a2 2 0 0 1-2-2V6a2 2 0 0 1 2-2h2"/><rect x="8" y="2" width="8" height="4" rx="1" ry="1"/></svg>
+                  <span id="inlineOrderHeaderTitle">Bitte links einen Auftrag auswählen</span>
+                </div>
                 <div id="inlineOrderHeaderSub" class="send-order-sub">Wähle einen Auftrag aus der Liste, um Ziel &amp; Teile-Zuordnung zu konfigurieren.</div>
               </div>
 
@@ -3220,10 +3274,12 @@ MONITOR_PAGE_HTML = r"""<!doctype html>
                 <input id="inlineUploadTargetSelect" type="hidden" value="single_slices" />
                 <div class="seg-control" role="group" aria-label="Ziel in ForgeBase">
                   <button id="segTargetSingle" type="button" class="seg-btn active" data-upload-target="single_slices">
-                    Einzel-Slices (Kalkulation)
+                    <svg class="ico" viewBox="0 0 24 24"><path d="M14 2H6a2 2 0 0 0-2 2v16a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2V8z"/><polyline points="14 2 14 8 20 8"/><line x1="16" y1="13" x2="8" y2="13"/><line x1="16" y1="17" x2="8" y2="17"/></svg>
+                    <span>Einzel-Slices (Kalkulation)</span>
                   </button>
                   <button id="segTargetPlates" type="button" class="seg-btn" data-upload-target="production_plates">
-                    Fertigungsplatten (Druck)
+                    <svg class="ico" viewBox="0 0 24 24"><polygon points="12 2 2 7 12 12 22 7 12 2"/><polyline points="2 17 12 22 22 17"/><polyline points="2 12 12 17 22 12"/></svg>
+                    <span>Fertigungsplatten (Druck)</span>
                   </button>
                 </div>
               </div>
@@ -3232,47 +3288,72 @@ MONITOR_PAGE_HTML = r"""<!doctype html>
 
               <!-- Positions-Zuordnung im Fokus -->
               <div id="inlinePosFieldWrap" class="send-field">
-                <label for="inlinePosSelect">Position im Auftrag</label>
+                <label for="inlinePosSelect">
+                  <svg class="ico ico-muted" viewBox="0 0 24 24"><path d="M21 10c0 7-9 13-9 13s-9-6-9-13a9 9 0 0 1 18 0z"/><circle cx="12" cy="10" r="3"/></svg>
+                  <span>Position im Auftrag</span>
+                </label>
                 <select id="inlinePosSelect"></select>
               </div>
 
               <div id="inlinePlatePosWrap" class="send-field hidden">
-                <label>Teile auf dieser Platte (Quell-Positionen)</label>
+                <label>
+                  <svg class="ico ico-muted" viewBox="0 0 24 24"><polygon points="12 2 2 7 12 12 22 7 12 2"/><polyline points="2 17 12 22 22 17"/><polyline points="2 12 12 17 22 12"/></svg>
+                  <span>Teile auf dieser Platte (Quell-Positionen)</span>
+                </label>
                 <div id="inlinePlatePosRows" class="plate-pos-list"></div>
               </div>
 
               <!-- Ausklappbare Erweiterte Optionen (standardmäßig zugeklappt) -->
               <div>
                 <button id="inlineAdvToggleBtn" type="button" class="adv-toggle-btn" aria-expanded="false">
-                  <span id="inlineAdvToggleLabel">▸ Erweiterte Optionen (Dateiname, Ordner, Notizen, Revision)</span>
+                  <span class="adv-toggle-left">
+                    <span id="inlineAdvChevron">▸</span>
+                    <svg class="ico ico-muted" viewBox="0 0 24 24"><circle cx="12" cy="12" r="3"/><path d="M19.4 15a1.65 1.65 0 0 0 .33 1.82l.06.06a2 2 0 1 1-2.83 2.83l-.06-.06a1.65 1.65 0 0 0-1.82-.33 1.65 1.65 0 0 0-1 1.51V21a2 2 0 0 1-4 0v-.09A1.65 1.65 0 0 0 9 19.4a1.65 1.65 0 0 0-1.82.33l-.06.06a2 2 0 1 1-2.83-2.83l.06-.06a1.65 1.65 0 0 0 .33-1.82 1.65 1.65 0 0 0-1.51-1H3a2 2 0 0 1 0-4h.09A1.65 1.65 0 0 0 4.6 9a1.65 1.65 0 0 0-.33-1.82l-.06-.06a2 2 0 1 1 2.83-2.83l.06.06a1.65 1.65 0 0 0 1.82.33H9a1.65 1.65 0 0 0 1-1.51V3a2 2 0 0 1 4 0v.09a1.65 1.65 0 0 0 1 1.51 1.65 1.65 0 0 0 1.82-.33l.06-.06a2 2 0 1 1 2.83 2.83l-.06.06a1.65 1.65 0 0 0-.33 1.82V9a1.65 1.65 0 0 0 1.51 1H21a2 2 0 0 1 0 4h-.09a1.65 1.65 0 0 0-1.51 1z"/></svg>
+                    <span>Erweiterte Optionen (Dateiname, Ordner, Notizen, Revision)</span>
+                  </span>
                   <span id="inlineAdvActiveDot" class="adv-dot hidden">
                     <span class="adv-dot-bullet"></span>
                     <span id="inlineAdvActiveText">Aktiv</span>
                   </span>
                 </button>
-                <div id="inlineAdvPanel" class="adv-panel hidden" style="margin-top:8px;">
+                <div id="inlineAdvPanel" class="adv-panel hidden" style="margin-top:10px;">
                   <div id="inlineSingleRow" class="send-grid">
                     <div class="send-field">
-                      <label for="inlineFilenameInput">Dateiname</label>
+                      <label for="inlineFilenameInput">
+                        <svg class="ico ico-sm ico-muted" viewBox="0 0 24 24"><path d="M11 4H4a2 2 0 0 0-2 2v14a2 2 0 0 0 2 2h14a2 2 0 0 0 2-2v-7"/><path d="M18.5 2.5a2.121 2.121 0 0 1 3 3L12 15l-4 1 1-4 9.5-9.5z"/></svg>
+                        <span>Dateiname</span>
+                      </label>
                       <input id="inlineFilenameInput" type="text" placeholder="druckjob.gcode" />
                     </div>
                     <div id="inlineReplaceWrap" class="send-field">
-                      <label for="inlineReplaceSelect">Bestehende Datei ersetzen (optional · Rev. +1)</label>
+                      <label for="inlineReplaceSelect">
+                        <svg class="ico ico-sm ico-muted" viewBox="0 0 24 24"><polyline points="23 4 23 10 17 10"/><path d="M20.49 15a9 9 0 1 1-2.12-9.36L23 10"/></svg>
+                        <span>Bestehende Datei ersetzen (optional · Rev. +1)</span>
+                      </label>
                       <select id="inlineReplaceSelect"></select>
                     </div>
                   </div>
                   <div class="send-grid">
                     <div class="send-field">
-                      <label for="inlineFolderSelect">Ziel-Ordner (Modell / CAD Daten)</label>
+                      <label for="inlineFolderSelect">
+                        <svg class="ico ico-sm ico-muted" viewBox="0 0 24 24"><path d="M22 19a2 2 0 0 1-2 2H4a2 2 0 0 1-2-2V5a2 2 0 0 1 2-2h5l2 3h9a2 2 0 0 1 2 2z"/></svg>
+                        <span>Ziel-Ordner (Modell / CAD Daten)</span>
+                      </label>
                       <select id="inlineFolderSelect"></select>
                     </div>
                     <div class="send-field">
-                      <label for="inlineNoteInput">Notiz / Revision (optional)</label>
+                      <label for="inlineNoteInput">
+                        <svg class="ico ico-sm ico-muted" viewBox="0 0 24 24"><path d="M17 3a2.828 2.828 0 1 1 4 4L7.5 20.5 2 22l1.5-5.5L17 3z"/></svg>
+                        <span>Notiz / Revision (optional)</span>
+                      </label>
                       <input id="inlineNoteInput" type="text" placeholder="z. B. Platte 1, 0.2mm PLA…" />
                     </div>
                   </div>
                   <div id="inlineNewFolderWrap" class="send-field hidden">
-                    <label for="inlineNewFolderInput">Neuer Modell-Ordner (wird direkt angelegt)</label>
+                    <label for="inlineNewFolderInput">
+                      <svg class="ico ico-sm ico-muted" viewBox="0 0 24 24"><path d="M22 19a2 2 0 0 1-2 2H4a2 2 0 0 1-2-2V5a2 2 0 0 1 2-2h5l2 3h9a2 2 0 0 1 2 2z"/><line x1="12" y1="11" x2="12" y2="17"/><line x1="9" y1="14" x2="15" y2="14"/></svg>
+                      <span>Neuer Modell-Ordner (wird direkt angelegt)</span>
+                    </label>
                     <input id="inlineNewFolderInput" type="text" placeholder="z. B. Raumschiff, Elinea, Baugruppe A…" />
                   </div>
                 </div>
@@ -3283,7 +3364,10 @@ MONITOR_PAGE_HTML = r"""<!doctype html>
                 <div id="inlineSendBanner" class="banner hidden"></div>
                 <div class="send-footer">
                   <div id="inlineTargetInfo" class="send-target-info">Klicke links einen Auftrag an, um ihn auszuwählen.</div>
-                  <button id="inlineSendBtn" type="button" class="send-primary-btn" disabled>⚡ An diesen Auftrag senden</button>
+                  <button id="inlineSendBtn" type="button" class="send-primary-btn" disabled>
+                    <svg class="ico" viewBox="0 0 24 24"><polygon points="13 2 3 14 12 14 11 22 21 10 12 10 13 2"/></svg>
+                    <span id="inlineSendBtnLabel">An diesen Auftrag senden</span>
+                  </button>
                 </div>
               </div>
             </div>
@@ -3559,6 +3643,25 @@ MONITOR_PAGE_HTML = r"""<!doctype html>
       if ($("inlineNewFolderWrap")) $("inlineNewFolderWrap").classList.toggle("hidden", !wantProj || !isNew);
     }
 
+    const SVG_PATHS = {
+      warn: '<path d="M10.29 3.86L1.82 18a2 2 0 0 0 1.71 3h16.94a2 2 0 0 0 1.71-3L13.71 3.86a2 2 0 0 0-3.42 0z"/><line x1="12" y1="9" x2="12" y2="13"/><line x1="12" y1="17" x2="12.01" y2="17"/>',
+      user: '<path d="M20 21v-2a4 4 0 0 0-4-4H8a4 4 0 0 0-4 4v2"/><circle cx="12" cy="7" r="4"/>',
+      pin: '<path d="M21 10c0 7-9 13-9 13s-9-6-9-13a9 9 0 0 1 18 0z"/><circle cx="12" cy="10" r="3"/>',
+      printer: '<polyline points="6 9 6 2 18 2 18 9"/><path d="M6 18H4a2 2 0 0 1-2-2v-5a2 2 0 0 1 2-2h16a2 2 0 0 1 2 2v5a2 2 0 0 1-2 2h-2"/><rect x="6" y="14" width="12" height="8"/>',
+      clock: '<circle cx="12" cy="12" r="10"/><polyline points="12 6 12 12 16 14"/>',
+      scale: '<path d="M12 3v18"/><path d="M5 7h14"/><path d="M5 7l-2 6h4l-2-6z"/><path d="M19 7l-2 6h4l-2-6z"/>',
+      calendar: '<rect x="3" y="4" width="18" height="18" rx="2" ry="2"/><line x1="16" y1="2" x2="16" y2="6"/><line x1="8" y1="2" x2="8" y2="6"/><line x1="3" y1="10" x2="21" y2="10"/>',
+      layers: '<polygon points="12 2 2 7 12 12 22 7 12 2"/><polyline points="2 17 12 22 22 17"/><polyline points="2 12 12 17 22 12"/>',
+      hourglass: '<path d="M5 22h14"/><path d="M5 2h14"/><path d="M17 22v-4.172a2 2 0 0 0-.586-1.414L12 12l-4.414 4.414A2 2 0 0 0 7 17.828V22"/><path d="M7 2v4.172a2 2 0 0 0 .586 1.414L12 12l4.414-4.414A2 2 0 0 0 17 6.172V2"/>',
+      wrench: '<path d="M14.7 6.3a1 1 0 0 0 0 1.4l1.6 1.6a1 1 0 0 0 1.4 0l3.77-3.77a6 6 0 0 1-7.94 7.94l-6.91 6.91a2.12 2.12 0 0 1-3-3l6.91-6.91a6 6 0 0 1 7.94-7.94l-3.76 3.76z"/>',
+      check: '<polyline points="20 6 9 17 4 12"/>',
+      checkCircle: '<path d="M22 11.08V12a10 10 0 1 1-5.93-9.14"/><polyline points="22 4 12 14.01 9 11.01"/>',
+      pkg: '<path d="M21 16V8a2 2 0 0 0-1-1.73l-7-4a2 2 0 0 0-2 0l-7 4A2 2 0 0 0 3 8v8a2 2 0 0 0 1 1.73l7 4a2 2 0 0 0 2 0l7-4A2 2 0 0 0 21 16z"/><polyline points="3.27 6.96 12 12.01 20.73 6.96"/><line x1="12" y1="22.08" x2="12" y2="12"/>'
+    };
+    function svgIco(name, cls) {
+      return `<svg class="ico ${cls || ""}" viewBox="0 0 24 24">${SVG_PATHS[name] || ""}</svg>`;
+    }
+
     function syncInlineAdvIndicator() {
       const dot = $("inlineAdvActiveDot");
       const txt = $("inlineAdvActiveText");
@@ -3635,11 +3738,11 @@ MONITOR_PAGE_HTML = r"""<!doctype html>
           hdrSub.textContent = "Wähle einen Auftrag aus der Liste, um Ziel & Teile-Zuordnung zu konfigurieren.";
         } else {
           hdrTitle.textContent = `Gewählter Auftrag: ${order.order_number} — ${order.title}`;
-          const subBits = [];
-          if (order.customer_name) subBits.push(`Kunde: ${order.customer_name}`);
-          if (order.positions_count) subBits.push(`${order.positions_count} Pos.`);
-          subBits.push(order.device_name ? `Drucker: ${order.device_name}` : "Drucker: Nicht geplant");
-          hdrSub.textContent = subBits.join(" · ");
+          const subHtml = [];
+          if (order.customer_name) subHtml.push(`<span class="send-order-sub-item">${svgIco("user", "ico-sm ico-muted")}Kunde: ${order.customer_name}</span>`);
+          if (order.positions_count) subHtml.push(`<span class="send-order-sub-item">${svgIco("pin", "ico-sm ico-muted")}${order.positions_count} Pos.</span>`);
+          subHtml.push(`<span class="send-order-sub-item">${svgIco("printer", "ico-sm ico-muted")}Drucker: ${order.device_name || "Nicht geplant"}</span>`);
+          hdrSub.innerHTML = subHtml.join("");
         }
       }
 
@@ -3658,11 +3761,11 @@ MONITOR_PAGE_HTML = r"""<!doctype html>
       const targetInfo = $("inlineTargetInfo");
       if (targetInfo) {
         if (!state.logged_in) {
-          targetInfo.textContent = "Bitte zuerst unter Konfiguration bei ForgeBase anmelden.";
+          targetInfo.innerHTML = `${svgIco("warn", "ico-sm")}<span>Bitte zuerst unter Konfiguration bei ForgeBase anmelden.</span>`;
         } else if (!order) {
-          targetInfo.textContent = "Klicke links einen Auftrag an, um ihn auszuwählen.";
+          targetInfo.innerHTML = `${svgIco("warn", "ico-sm")}<span>Klicke links einen Auftrag an, um ihn auszuwählen.</span>`;
         } else if (chosen.length === 0) {
-          targetInfo.textContent = "Bitte zuerst in Orca slicen oder links + G-Code wählen.";
+          targetInfo.innerHTML = `${svgIco("warn", "ico-sm")}<span>Bitte zuerst in Orca slicen oder links + G-Code wählen.</span>`;
         } else {
           const plateTxt = chosen.length > 1 ? `${chosen.length} Platten` : (single.filename || "1 Platte");
           const totalParts = targetVal === "production_plates"
@@ -3671,20 +3774,23 @@ MONITOR_PAGE_HTML = r"""<!doctype html>
           const partsTxt = targetVal === "production_plates" && totalParts > 0
             ? ` · ${totalParts} ${totalParts === 1 ? "Teil" : "Teile"}`
             : "";
-          targetInfo.innerHTML = `Bereit: <strong>${plateTxt}</strong>${partsTxt}`;
+          targetInfo.innerHTML = `${svgIco("checkCircle", "ico-sm")}<span>Bereit: <strong>${plateTxt}</strong>${partsTxt}</span>`;
         }
       }
 
       const sendBtn = $("inlineSendBtn");
+      const sendBtnLbl = $("inlineSendBtnLabel");
       if (sendBtn) {
         if (inlineUploadBusy) {
           sendBtn.disabled = true;
-          sendBtn.textContent = "Exportiere & sende…";
+          if (sendBtnLbl) sendBtnLbl.textContent = "Exportiere & sende…";
         } else {
           sendBtn.disabled = !state.logged_in || !order || chosen.length === 0;
-          sendBtn.textContent = chosen.length > 1
-            ? `⚡ ${chosen.length} Platten an diesen Auftrag senden`
-            : "⚡ An diesen Auftrag senden";
+          if (sendBtnLbl) {
+            sendBtnLbl.textContent = chosen.length > 1
+              ? `${chosen.length} Platten an diesen Auftrag senden`
+              : "An diesen Auftrag senden";
+          }
         }
       }
       syncInlineFolderUi();
@@ -3894,9 +4000,10 @@ MONITOR_PAGE_HTML = r"""<!doctype html>
         }
         platesRows.innerHTML = "";
         if (capturedPlates.length === 0) {
-          platesRows.appendChild(
-            el("div", "hdr-plates-empty", "Noch keine Platte geslicet – in OrcaSlicer slicen oder oben „+ G-Code wählen“.")
-          );
+          const emptyDiv = document.createElement("div");
+          emptyDiv.className = "hdr-plates-empty";
+          emptyDiv.innerHTML = `${svgIco("warn", "ico-sm")}<span>Noch keine Platte geslicet – in OrcaSlicer slicen oder oben „+ G-Code wählen“.</span>`;
+          platesRows.appendChild(emptyDiv);
         } else {
           capturedPlates.forEach((p) => {
             const row = el("div", "hdr-plate-row");
@@ -4016,14 +4123,12 @@ MONITOR_PAGE_HTML = r"""<!doctype html>
     if ($("inlineAdvToggleBtn")) {
       $("inlineAdvToggleBtn").addEventListener("click", () => {
         const panel = $("inlineAdvPanel");
-        const lbl = $("inlineAdvToggleLabel");
+        const chev = $("inlineAdvChevron");
         if (!panel) return;
         const willOpen = panel.classList.contains("hidden");
         panel.classList.toggle("hidden", !willOpen);
         $("inlineAdvToggleBtn").setAttribute("aria-expanded", willOpen ? "true" : "false");
-        if (lbl) {
-          lbl.textContent = (willOpen ? "▾ " : "▸ ") + "Erweiterte Optionen (Dateiname, Ordner, Notizen, Revision)";
-        }
+        if (chev) chev.textContent = willOpen ? "▾" : "▸";
       });
     }
 
@@ -4385,24 +4490,44 @@ MONITOR_PAGE_HTML = r"""<!doctype html>
         left.appendChild(el("div", "o-title", o.title || "Ohne Titel"));
         head.appendChild(left);
         const rightBadges = el("div", "p-badges");
-        if (isSel) rightBadges.appendChild(el("span", "o-sel-badge", "✓ Ausgewählt"));
-        rightBadges.appendChild(el("span", `st-pill ${isProdStatus ? "printing" : "ready"}`, statusDe));
+        if (isSel) {
+          const selBadge = document.createElement("span");
+          selBadge.className = "o-sel-badge";
+          selBadge.innerHTML = `${svgIco("check", "ico-sm")}<span>Ausgewählt</span>`;
+          rightBadges.appendChild(selBadge);
+        }
+        const statusIcoName =
+          isProdStatus ? "wrench"
+          : stLow === "awaiting_confirmation" ? "hourglass"
+          : stLow === "shipping" ? "pkg"
+          : stLow === "completed" ? "checkCircle"
+          : "pin";
+        const stPillEl = document.createElement("span");
+        stPillEl.className = `st-pill ${isProdStatus ? "printing" : (stLow === "awaiting_confirmation" ? "paused" : "ready")}`;
+        stPillEl.innerHTML = `${svgIco(statusIcoName, "ico-sm")}<span>${statusDe}</span>`;
+        rightBadges.appendChild(stPillEl);
         head.appendChild(rightBadges);
         card.appendChild(head);
 
         const isMatch = matchesSlicedPrinterInline(o.planned_printers || []);
-        const plannedTxt = o.device_name
-          ? `${isMatch ? "✓ " : "🖨 "}Geplanter Drucker: ${o.device_name}`
-          : "🖨 Geplanter Drucker: Nicht geplant";
-        card.appendChild(el("div", `o-printer${!o.device_name ? " unassigned" : (isMatch ? " match" : "")}`, plannedTxt));
+        const printerDiv = document.createElement("div");
+        printerDiv.className = `o-printer${!o.device_name ? " unassigned" : (isMatch ? " match" : "")}`;
+        printerDiv.innerHTML = `${svgIco(isMatch ? "check" : "printer", "ico-sm")}<span>Geplanter Drucker: ${o.device_name || "Nicht geplant"}</span>`;
+        card.appendChild(printerDiv);
 
         const meta = el("div", "o-meta");
-        if (o.customer_name) meta.appendChild(el("span", "", `Kunde: ${o.customer_name}`));
-        if (o.positions_count) meta.appendChild(el("span", "", `${o.positions_count} Pos.`));
-        if (o.material_label) meta.appendChild(el("span", "", o.material_label));
-        if (o.due_label) meta.appendChild(el("span", "", `Fällig: ${o.due_label}`));
-        if (o.hours_label) meta.appendChild(el("span", "", `⏱ ${o.hours_label}`));
-        if (o.grams_label) meta.appendChild(el("span", "", `⚖ ${o.grams_label}`));
+        const addMeta = (icoName, text) => {
+          const sp = document.createElement("span");
+          sp.className = "lbl-ico";
+          sp.innerHTML = `${svgIco(icoName, "ico-sm ico-muted")}<span>${text}</span>`;
+          meta.appendChild(sp);
+        };
+        if (o.customer_name) addMeta("user", `Kunde: ${o.customer_name}`);
+        if (o.positions_count) addMeta("pin", `${o.positions_count} Pos.`);
+        if (o.material_label) addMeta("layers", o.material_label);
+        if (o.due_label) addMeta("calendar", o.due_label);
+        if (o.hours_label) addMeta("clock", o.hours_label);
+        if (o.grams_label) addMeta("scale", o.grams_label);
         card.appendChild(meta);
         grid.appendChild(card);
       });
