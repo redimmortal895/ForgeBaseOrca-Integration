@@ -1215,6 +1215,280 @@ def _extract_gcode_plate_objects(raw_bytes: bytes) -> tuple[str, ...]:
     return ()
 
 
+def _clean_detected_object_name(raw_name: str) -> str:
+    """Normalize an OrcaSlicer object/instance name to a clean model label (stripping copy/id/file suffixes)."""
+    s = os.path.basename(str(raw_name or "").strip().strip('"').strip("'"))
+    if not s:
+        return ""
+    s = re.sub(r"\.(?:stl|3mf|obj|step|stp|amf)$", "", s, flags=re.IGNORECASE).strip()
+    s = re.sub(
+        r"(?:[_\s-]+id[:_]\d+(?:[_\s-]+copy[:_\s]\d+)?|[_\s-]+copy[:_\s]\d+|#\d+)$",
+        "",
+        s,
+        flags=re.IGNORECASE,
+    ).strip(" _-.")
+    s = re.sub(r"\.(?:stl|3mf|obj|step|stp|amf)$", "", s, flags=re.IGNORECASE).strip()
+    return s[:120]
+
+
+def _extract_gcode_object_instances(raw_bytes: bytes) -> list[dict]:
+    """Extract detected models and their instance counts on a plate from G-code comments."""
+    if not raw_bytes:
+        return []
+    text = _extract_gcode_meta_text(raw_bytes, window_bytes=524288)
+    raw_instances: list[str] = []
+    seen_raw: set[str] = set()
+
+    for m in re.finditer(r"EXCLUDE_OBJECT_DEFINE[^\r\n]*\bNAME=([^\s\r\n]+)", text, re.IGNORECASE):
+        nm = m.group(1).strip().strip('"').strip("'")
+        if nm and nm not in seen_raw:
+            seen_raw.add(nm)
+            raw_instances.append(nm)
+
+    if not raw_instances:
+        for m in re.finditer(r";\s*printing object\s+([^\r\n]+)", text, re.IGNORECASE):
+            nm = m.group(1).strip().strip('"').strip("'")
+            if nm and nm not in seen_raw:
+                seen_raw.add(nm)
+                raw_instances.append(nm)
+
+    if not raw_instances:
+        return []
+
+    counts: dict[str, dict] = {}
+    order_keys: list[str] = []
+    for raw_nm in raw_instances:
+        cleaned = _clean_detected_object_name(raw_nm)
+        if not cleaned or cleaned.lower() in ("wipe_tower", "prime_tower", "purge_tower"):
+            continue
+        key = cleaned.lower()
+        if key not in counts:
+            counts[key] = {"name": cleaned, "count": 0}
+            order_keys.append(key)
+        counts[key]["count"] += 1
+
+    return [counts[k] for k in order_keys if counts[k]["count"] > 0]
+
+
+_PROJECT_3MF_PLATES_CACHE: dict = {
+    "key": None,
+    "info": {"plate_count": None, "plates": {}},
+}
+
+
+def _parse_3mf_plates_info(raw_bytes: bytes) -> dict:
+    """Inspect a project .3mf ZIP to extract plate count and per-plate object names + instance counts."""
+    result: dict = {"plate_count": None, "plates": {}}
+    if not raw_bytes:
+        return result
+    try:
+        with zipfile.ZipFile(io.BytesIO(raw_bytes), "r") as zf:
+            names = zf.namelist()
+            plate_indices: set[int] = set()
+            plates_map: dict[int, dict] = {}
+
+            # 1. Metadata/plate_<N>.json (OrcaSlicer / BambuStudio)
+            for zname in names:
+                m_pj = re.match(r"^Metadata/plate_(\d+)\.json$", zname, re.IGNORECASE)
+                if not m_pj:
+                    continue
+                p_idx = int(m_pj.group(1))
+                if p_idx < 1:
+                    continue
+                plate_indices.add(p_idx)
+                try:
+                    pdata = json.loads(zf.read(zname).decode("utf-8", errors="replace"))
+                except Exception:
+                    continue
+                if not isinstance(pdata, dict):
+                    continue
+                p_name = str(pdata.get("plate_name") or pdata.get("name") or "").strip()
+                bbox_objs = pdata.get("bbox_objects")
+                obj_counts: dict[str, dict] = {}
+                obj_order: list[str] = []
+                if isinstance(bbox_objs, list):
+                    for bo in bbox_objs:
+                        if not isinstance(bo, dict):
+                            continue
+                        raw_oname = str(bo.get("name") or bo.get("object_name") or "").strip()
+                        cleaned = _clean_detected_object_name(raw_oname)
+                        if not cleaned or cleaned.lower() in ("wipe_tower", "prime_tower", "purge_tower"):
+                            continue
+                        k = cleaned.lower()
+                        if k not in obj_counts:
+                            obj_counts[k] = {"name": cleaned, "count": 0}
+                            obj_order.append(k)
+                        obj_counts[k]["count"] += 1
+                plates_map[p_idx] = {
+                    "name": p_name,
+                    "objects": [obj_counts[k] for k in obj_order],
+                }
+
+            # 2. Metadata/model_settings.config (authoritative plate + model_instance structure)
+            ms_entry = next((n for n in names if n.lower() == "metadata/model_settings.config"), None)
+            if ms_entry:
+                try:
+                    ms_root = ET.fromstring(zf.read(ms_entry))
+                    obj_name_by_id: dict[str, str] = {}
+                    for obj_el in ms_root.findall("object"):
+                        oid = str(obj_el.attrib.get("id") or "").strip()
+                        if not oid:
+                            continue
+                        oname = ""
+                        for md in obj_el.findall("metadata"):
+                            if str(md.attrib.get("key") or "").lower() == "name":
+                                oname = str(md.attrib.get("value") or "").strip()
+                                break
+                        if not oname:
+                            first_part = obj_el.find("part")
+                            if first_part is not None:
+                                for md in first_part.findall("metadata"):
+                                    if str(md.attrib.get("key") or "").lower() == "name":
+                                        oname = str(md.attrib.get("value") or "").strip()
+                                        break
+                        if oname:
+                            obj_name_by_id[oid] = _clean_detected_object_name(oname) or oname
+
+                    plate_els = ms_root.findall("plate")
+                    for seq_i, pl_el in enumerate(plate_els, start=1):
+                        p_idx = seq_i
+                        p_name = ""
+                        for md in pl_el.findall("metadata"):
+                            k = str(md.attrib.get("key") or "").lower()
+                            v = str(md.attrib.get("value") or "").strip()
+                            if k == "plater_id" and v.isdigit() and int(v) >= 1:
+                                p_idx = int(v)
+                            elif k == "plater_name" and v:
+                                p_name = v
+                        plate_indices.add(p_idx)
+                        inst_counts: dict[str, dict] = {}
+                        inst_order: list[str] = []
+                        for inst_el in pl_el.findall("model_instance"):
+                            oid = ""
+                            for md in inst_el.findall("metadata"):
+                                if str(md.attrib.get("key") or "").lower() == "object_id":
+                                    oid = str(md.attrib.get("value") or "").strip()
+                                    break
+                            nm = obj_name_by_id.get(oid, "")
+                            if not nm or nm.lower() in ("wipe_tower", "prime_tower", "purge_tower"):
+                                continue
+                            k = nm.lower()
+                            if k not in inst_counts:
+                                inst_counts[k] = {"name": nm, "count": 0}
+                                inst_order.append(k)
+                            inst_counts[k]["count"] += 1
+
+                        prev_entry = plates_map.get(p_idx) or {"name": "", "objects": []}
+                        objs_from_ms = [inst_counts[k] for k in inst_order]
+                        plates_map[p_idx] = {
+                            "name": p_name or prev_entry.get("name") or "",
+                            "objects": objs_from_ms if objs_from_ms else list(prev_entry.get("objects") or []),
+                        }
+                except Exception:
+                    pass
+
+            if plate_indices:
+                result["plate_count"] = max(len(plate_indices), max(plate_indices))
+                result["plates"] = plates_map
+    except Exception:
+        pass
+    return result
+
+
+def _get_orca_host_plate_count() -> int | None:
+    """Query OrcaSlicer host plater for the current number of plates if exposed."""
+    try:
+        host = getattr(orca, "host", None)
+        if host is None:
+            return None
+        plater_fn = getattr(host, "plater", None)
+        plater = plater_fn() if callable(plater_fn) else plater_fn
+        if plater is None:
+            return None
+        for attr in ("get_plate_count", "plate_count", "get_partplate_count", "partplate_count"):
+            val = getattr(plater, attr, None)
+            if callable(val):
+                try:
+                    val = val()
+                except Exception:
+                    val = None
+            if isinstance(val, int) and val >= 1:
+                return val
+        for attr in ("get_partplate_list", "partplate_list", "plates"):
+            val = getattr(plater, attr, None)
+            if callable(val):
+                try:
+                    val = val()
+                except Exception:
+                    val = None
+            if isinstance(val, (list, tuple)) and len(val) >= 1:
+                return len(val)
+    except Exception:
+        pass
+    return None
+
+
+def _get_active_project_plates_info() -> dict:
+    """Return cached plate count and per-plate detected objects from the active/manual .3mf or Orca host."""
+    manual_bytes = None
+    active_path = ""
+    with _CAPTURED_GCODE_LOCK:
+        manual_bytes = _ACTIVE_PROJECT_STATE.get("manual_bytes")
+        active_path = str(_ACTIVE_PROJECT_STATE.get("path") or "").strip()
+
+    if manual_bytes:
+        cache_key = ("manual", len(manual_bytes), hash(manual_bytes[:1024]))
+        if _PROJECT_3MF_PLATES_CACHE.get("key") == cache_key:
+            return _PROJECT_3MF_PLATES_CACHE["info"]
+        info = _parse_3mf_plates_info(manual_bytes)
+        _PROJECT_3MF_PLATES_CACHE["key"] = cache_key
+        _PROJECT_3MF_PLATES_CACHE["info"] = info
+        return info
+
+    if not active_path or not os.path.isfile(active_path):
+        active_path = _get_orca_plater_project_path()
+
+    if active_path and os.path.isfile(active_path):
+        try:
+            st = os.stat(active_path)
+            cache_key = ("file", active_path, int(st.st_mtime_ns), int(st.st_size))
+            if _PROJECT_3MF_PLATES_CACHE.get("key") == cache_key:
+                return _PROJECT_3MF_PLATES_CACHE["info"]
+            with open(active_path, "rb") as fh:
+                raw_3mf = fh.read()
+            info = _parse_3mf_plates_info(raw_3mf)
+            if info.get("plate_count") is None:
+                host_cnt = _get_orca_host_plate_count()
+                if host_cnt is not None:
+                    info["plate_count"] = host_cnt
+            _PROJECT_3MF_PLATES_CACHE["key"] = cache_key
+            _PROJECT_3MF_PLATES_CACHE["info"] = info
+            return info
+        except Exception:
+            pass
+
+    host_cnt = _get_orca_host_plate_count()
+    return {"plate_count": host_cnt, "plates": {}}
+
+
+def _reconcile_auto_plates_locked(order_scope: str, project_plate_count: int | None) -> None:
+    """Ensure auto-captured plates never exceed the active project's plate count (manual files remain untouched)."""
+    global _CAPTURED_GCODE
+    if project_plate_count is None or project_plate_count < 1:
+        return
+    before_len = len(_CAPTURED_PLATES)
+    _CAPTURED_PLATES[:] = [
+        p for p in _CAPTURED_PLATES
+        if (
+            str(p.get("order_scope") or "") != order_scope
+            or bool(p.get("is_manual"))
+            or int(p.get("plate_index") or 1) <= project_plate_count
+        )
+    ]
+    if len(_CAPTURED_PLATES) != before_len:
+        _CAPTURED_GCODE = _CAPTURED_PLATES[-1] if _CAPTURED_PLATES else None
+
+
 def _normalize_plate_base_name(raw_name: str) -> str:
     """Normalize a G-code filename by stripping extensions and dynamic weight/time/layer suffixes."""
     base = os.path.basename(str(raw_name or "").strip())
@@ -1470,6 +1744,10 @@ def store_captured_gcode_bytes(
 
     meta = parse_gcode_quick_meta(raw_bytes)
     obj_sig = _extract_gcode_plate_objects(raw_bytes)
+    gcode_detected_objs = _extract_gcode_object_instances(raw_bytes)
+    proj_plates_info = _get_active_project_plates_info()
+    proj_plate_count = proj_plates_info.get("plate_count")
+    proj_plates_map = proj_plates_info.get("plates") if isinstance(proj_plates_info.get("plates"), dict) else {}
     temp_pid, temp_slot = _parse_orca_temp_slot(raw_source_path)
     if temp_slot is None:
         temp_pid, temp_slot = _parse_orca_temp_slot(filename)
@@ -1488,6 +1766,7 @@ def store_captured_gcode_bytes(
 
     with _CAPTURED_GCODE_LOCK:
         scoped_plates = [p for p in _CAPTURED_PLATES if str(p.get("order_scope") or "") == order_scope]
+        scoped_auto_plates = [p for p in scoped_plates if not bool(p.get("is_manual"))]
 
         # 1. Identical G-code bytes already captured in same scope -> NEVER duplicate!
         if not manual:
@@ -1506,6 +1785,7 @@ def store_captured_gcode_bytes(
 
         # Full filename (lowercased, NOT stripped of weight/time!) as safe fallback when plate_index is unknown
         raw_full_name = os.path.basename(str(filename or raw_source_path or "").strip()).lower()
+        norm_input_base = _normalize_plate_base_name(raw_full_name)
         is_temp_raw_name = (
             not raw_full_name
             or raw_full_name.startswith(".")
@@ -1518,13 +1798,13 @@ def store_captured_gcode_bytes(
         if manual:
             if explicit_name_idx is not None and int(explicit_name_idx) >= 1:
                 resolved_idx = int(explicit_name_idx)
-                plate_key = f"plate_{resolved_idx}"
-            elif gcode_idx is not None and int(gcode_idx) >= 1:
-                resolved_idx = int(gcode_idx)
-                plate_key = f"plate_{resolved_idx}"
+                plate_key = f"manual_plate_{resolved_idx}_{_CAPTURE_SEQ + 1}"
             elif raw_full_name and not is_temp_raw_name:
                 existing_same_file = next(
-                    (p for p in scoped_plates if str(p.get("plate_key") or "") == f"file::{raw_full_name}"),
+                    (
+                        p for p in scoped_plates
+                        if bool(p.get("is_manual")) and str(p.get("plate_key") or "") == f"file::{raw_full_name}"
+                    ),
                     None,
                 )
                 if existing_same_file is not None:
@@ -1554,29 +1834,44 @@ def store_captured_gcode_bytes(
             # Batch slice slot 0 ('.PID.0.gcode' with sibling '.PID.1.gcode') is always Plate 1
             resolved_idx = 1
             plate_key = "plate_1"
-        elif active_idx is not None:
-            # Single-plate slice with known active plate in Orca -> always updates that plate in place
-            resolved_idx = int(active_idx)
+        elif temp_slot == 0:
+            # Single-plate Orca temp file ('.PID.0.gcode') without sibling slot 1:
+            # Always update the active plate (or plate_1) IN-PLACE — NEVER spawn _Platte2 / _Platte3!
+            resolved_idx = int(active_idx) if active_idx is not None else 1
+            if proj_plate_count == 1:
+                resolved_idx = 1
             plate_key = f"plate_{resolved_idx}"
             if not resolved_name and active_name:
                 resolved_name = active_name
+        elif active_idx is not None:
+            # Single-plate slice with known active plate in Orca -> always updates that plate in place
+            resolved_idx = int(active_idx)
+            if proj_plate_count == 1:
+                resolved_idx = 1
+            plate_key = f"plate_{resolved_idx}"
+            if not resolved_name and active_name:
+                resolved_name = active_name
+        elif proj_plate_count == 1:
+            # Active project .3mf has exactly 1 plate -> ALWAYS update plate_1 in place!
+            resolved_idx = 1
+            plate_key = "plate_1"
         else:
             # Fallback when plate_index is completely unavailable:
             # 1) Match by explicit non-empty plate_name
-            # 2) Match by full filename (preserving weight/time so Plate 1 and Plate 2 never collide!)
+            # 2) Match by exact filename or normalized project/object base name (ignoring volatile time/weight!)
             # 3) Match by exact real object-name signature
-            # 4) Otherwise allocate next plate index with unique file/hash fallback key
+            # 4) If only 1 auto plate exists and project does not declare multiple plates, update plate_1 in place!
             matched_existing = None
             if resolved_name:
                 rn_low = resolved_name.lower()
                 matched_existing = next(
-                    (p for p in scoped_plates if str(p.get("plate_name") or "").strip().lower() == rn_low),
+                    (p for p in scoped_auto_plates if str(p.get("plate_name") or "").strip().lower() == rn_low),
                     None,
                 )
             if matched_existing is None and raw_full_name and not is_temp_raw_name:
                 matched_existing = next(
                     (
-                        p for p in scoped_plates
+                        p for p in scoped_auto_plates
                         if str(p.get("plate_key") or "") == f"file::{raw_full_name}"
                         or str(p.get("filename") or "").strip().lower() == raw_full_name
                     ),
@@ -1584,19 +1879,38 @@ def store_captured_gcode_bytes(
                 )
             if matched_existing is None and obj_sig:
                 matched_existing = next(
-                    (p for p in scoped_plates if p.get("obj_sig") and p.get("obj_sig") == obj_sig),
+                    (p for p in scoped_auto_plates if p.get("obj_sig") and p.get("obj_sig") == obj_sig),
                     None,
                 )
+            if matched_existing is None and norm_input_base and not is_temp_raw_name:
+                same_base_candidates = [
+                    p for p in scoped_auto_plates
+                    if str(p.get("norm_base") or "") == norm_input_base
+                ]
+                if len(same_base_candidates) == 1:
+                    matched_existing = same_base_candidates[0]
 
             if matched_existing is not None:
                 resolved_idx = int(matched_existing.get("plate_index") or 1)
-                plate_key = str(matched_existing.get("plate_key"))
+                plate_key = f"plate_{resolved_idx}"
+            elif (proj_plate_count is None or proj_plate_count <= 1) and len(scoped_auto_plates) <= 1:
+                resolved_idx = 1
+                plate_key = "plate_1"
             else:
-                resolved_idx = max((int(p.get("plate_index") or 0) for p in scoped_plates), default=0) + 1
-                if raw_full_name and not is_temp_raw_name:
-                    plate_key = f"file::{raw_full_name}"
-                else:
-                    plate_key = f"hash::{hash(fp) & 0xffffffff:08x}"
+                resolved_idx = max((int(p.get("plate_index") or 0) for p in scoped_auto_plates), default=0) + 1
+                if proj_plate_count is not None and resolved_idx > proj_plate_count:
+                    resolved_idx = proj_plate_count
+                plate_key = f"plate_{resolved_idx}"
+
+        proj_plate_meta = proj_plates_map.get(resolved_idx) if isinstance(proj_plates_map, dict) else None
+        if not resolved_name and isinstance(proj_plate_meta, dict) and proj_plate_meta.get("name"):
+            resolved_name = str(proj_plate_meta.get("name") or "").strip()
+
+        detected_objs = (
+            list(proj_plate_meta.get("objects") or [])
+            if isinstance(proj_plate_meta, dict) and proj_plate_meta.get("objects")
+            else gcode_detected_objs
+        )
 
         clean_name = _resolve_clean_gcode_filename(
             filename,
@@ -1611,12 +1925,14 @@ def store_captured_gcode_bytes(
         entry = {
             "capture_id": _CAPTURE_SEQ,
             "order_scope": order_scope,
+            "is_manual": bool(manual),
             "plate_key": plate_key,
             "plate_index": resolved_idx,
             "plate_name": resolved_name,
             "plate_label": plate_label,
             "norm_base": norm_base,
             "obj_sig": obj_sig,
+            "detected_objects": detected_objs,
             "temp_pid": temp_pid,
             "temp_slot": temp_slot,
             "fingerprint": fp,
@@ -1644,19 +1960,23 @@ def store_captured_gcode_bytes(
             _CAPTURED_PLATES.append(entry)
 
         # Strict anti-duplicate guard: when plate_key is an authoritative 'plate_N',
-        # remove any stale fallback entry (e.g. older file:: / hash::) in the same scope with the same plate_index
-        # so 'Platte 2 (ALT)' and 'Platte 2 (NEU)' can NEVER coexist!
-        if plate_key == f"plate_{resolved_idx}":
+        # remove any stale non-manual entry in the same scope with the same plate_index
+        # so 'Platte 1 (ALT)' and 'Platte 1 (NEU)' can NEVER coexist!
+        if not manual and plate_key == f"plate_{resolved_idx}":
             _CAPTURED_PLATES[:] = [
                 p for p in _CAPTURED_PLATES
                 if (
                     p is entry
+                    or bool(p.get("is_manual"))
                     or str(p.get("order_scope") or "") != order_scope
                     or int(p.get("plate_index") or -1) != resolved_idx
                 )
             ]
 
-        _CAPTURED_PLATES.sort(key=lambda p: (int(p.get("plate_index") or 999), int(p.get("capture_id") or 0)))
+        if not manual:
+            _reconcile_auto_plates_locked(order_scope, proj_plate_count)
+
+        _CAPTURED_PLATES.sort(key=lambda p: (bool(p.get("is_manual")), int(p.get("plate_index") or 999), int(p.get("capture_id") or 0)))
 
         _CAPTURED_GCODE = entry
 
@@ -2971,13 +3291,50 @@ MONITOR_PAGE_HTML = r"""<!doctype html>
       box-shadow: 0 2px 10px rgba(37, 99, 235, 0.32);
     }
     .plate-pos-list {
-      display: flex; flex-direction: column; gap: 6px; margin-top: 5px;
-      max-height: 220px; overflow-y: auto; padding: 8px; border-radius: 10px;
+      display: flex; flex-direction: column; gap: 8px; margin-top: 5px;
+      max-height: 265px; overflow-y: auto; padding: 8px; border-radius: 10px;
       background: var(--surface-3); border: 1px solid var(--border);
+    }
+    .plate-alloc-group {
+      display: flex; flex-direction: column; gap: 6px;
+      padding: 8px; border-radius: 9px; background: rgba(15, 23, 42, 0.55);
+      border: 1px solid rgba(148, 163, 184, 0.14);
+    }
+    .plate-alloc-head {
+      display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between; gap: 6px;
+      padding-bottom: 5px; border-bottom: 1px solid rgba(148, 163, 184, 0.12);
+    }
+    .plate-alloc-title {
+      font-size: 11px; font-weight: 800; color: #f1f5f9; font-family: ui-monospace, Consolas, monospace;
+      overflow: hidden; text-overflow: ellipsis; white-space: nowrap; max-width: 100%;
+    }
+    .plate-detected-bar {
+      display: flex; flex-wrap: wrap; align-items: center; gap: 5px;
+      padding: 5px 7px; border-radius: 7px;
+      background: rgba(37, 99, 235, 0.12); border: 1px solid rgba(59, 130, 246, 0.28);
+      font-size: 10.5px; color: #bfdbfe;
+    }
+    .plate-detected-chip {
+      display: inline-flex; align-items: center; gap: 3px;
+      padding: 1px 6px; border-radius: 999px; font-weight: 700; font-size: 10px;
+      background: rgba(59, 130, 246, 0.22); color: #dbeafe;
+    }
+    .plate-match-chip {
+      display: inline-flex; align-items: center; gap: 3px;
+      padding: 1px 6px; border-radius: 999px; font-size: 10px; font-weight: 700;
+      background: rgba(16, 185, 129, 0.16); border: 1px solid rgba(52, 211, 153, 0.35);
+      color: #6ee7b7; flex-shrink: 0;
     }
     .plate-pos-row {
       display: flex; align-items: center; justify-content: space-between; gap: 8px;
       padding: 6px 8px; border-radius: 8px; background: rgba(24, 34, 53, 0.8);
+      border: 1px solid transparent; transition: border-color .12s ease, background .12s ease;
+    }
+    .plate-pos-row.active {
+      border-color: rgba(59, 130, 246, 0.42); background: rgba(37, 99, 235, 0.14);
+    }
+    .plate-pos-chk {
+      accent-color: #2563eb; cursor: pointer; margin: 0; flex-shrink: 0;
     }
     .plate-pos-info {
       display: flex; align-items: center; gap: 7px; min-width: 0; flex: 1;
@@ -3286,19 +3643,15 @@ MONITOR_PAGE_HTML = r"""<!doctype html>
 
               <div id="inlineTargetOverrideHint" class="banner hidden"></div>
 
-              <!-- Positions-Zuordnung im Fokus -->
-              <div id="inlinePosFieldWrap" class="send-field">
-                <label for="inlinePosSelect">
-                  <svg class="ico ico-muted" viewBox="0 0 24 24"><path d="M21 10c0 7-9 13-9 13s-9-6-9-13a9 9 0 0 1 18 0z"/><circle cx="12" cy="10" r="3"/></svg>
-                  <span>Position im Auftrag</span>
-                </label>
+              <!-- Positions- & Stückzahl-Zuordnung pro Platte im Fokus (Einzel-Slices & Fertigungsplatten) -->
+              <div id="inlinePosFieldWrap" class="send-field hidden">
                 <select id="inlinePosSelect"></select>
               </div>
 
-              <div id="inlinePlatePosWrap" class="send-field hidden">
+              <div id="inlinePlatePosWrap" class="send-field">
                 <label>
                   <svg class="ico ico-muted" viewBox="0 0 24 24"><polygon points="12 2 2 7 12 12 22 7 12 2"/><polyline points="2 17 12 22 22 17"/><polyline points="2 12 12 17 22 12"/></svg>
-                  <span>Teile auf dieser Platte (Quell-Positionen)</span>
+                  <span id="inlinePlatePosHeading">Position(en) &amp; Stückzahl auf dieser Platte</span>
                 </label>
                 <div id="inlinePlatePosRows" class="plate-pos-list"></div>
               </div>
@@ -3459,6 +3812,8 @@ MONITOR_PAGE_HTML = r"""<!doctype html>
     let selectedPlateKeys = new Set();
     let knownPlateKeys = new Set();
     let lastSelectedOrderRendered = null;
+    let inlinePlateAllocState = {}; // { [orderId]: { [plateKey]: { [posId]: qty } } }
+    let inlineUserEditedAllocs = new Set(); // `${orderId}::${plateKey}`
     let state = {
       logged_in: false,
       config: { server_url: "", username: "", monitor_only: true, auto_refresh_sec: 10, handoff_mode: "notify_only" },
@@ -3768,11 +4123,9 @@ MONITOR_PAGE_HTML = r"""<!doctype html>
           targetInfo.innerHTML = `${svgIco("warn", "ico-sm")}<span>Bitte zuerst in Orca slicen oder links + G-Code wählen.</span>`;
         } else {
           const plateTxt = chosen.length > 1 ? `${chosen.length} Platten` : (single.filename || "1 Platte");
-          const totalParts = targetVal === "production_plates"
-            ? collectInlinePlatePositionAllocations().reduce((s, a) => s + Number(a.quantity || 0), 0)
-            : 0;
-          const partsTxt = targetVal === "production_plates" && totalParts > 0
-            ? ` · ${totalParts} ${totalParts === 1 ? "Teil" : "Teile"}`
+          const totalParts = collectInlineTotalAllocatedParts();
+          const partsTxt = totalParts > 0
+            ? ` · ${totalParts} ${totalParts === 1 ? "Teil" : "Teile"} zugeordnet`
             : "";
           targetInfo.innerHTML = `${svgIco("checkCircle", "ico-sm")}<span>Bereit: <strong>${plateTxt}</strong>${partsTxt}</span>`;
         }
@@ -3857,10 +4210,102 @@ MONITOR_PAGE_HTML = r"""<!doctype html>
       setInlineUploadTarget(defaultTarget, order);
     }
 
+    function normalizeMatchStr(raw) {
+      return String(raw || "")
+        .toLowerCase()
+        .replace(/\.(stl|3mf|obj|gcode|gco|bgcode|step|stp)$/gi, "")
+        .replace(/[^a-z0-9äöüß]+/gi, " ")
+        .trim();
+    }
+
+    function computeAutoDetectedPlateAllocs(order, plate) {
+      const allPos = (order && Array.isArray(order.positions)) ? order.positions : [];
+      const detected = (plate && Array.isArray(plate.detected_objects)) ? plate.detected_objects : [];
+      const qtyByPos = {};
+      const matchHintByPos = {};
+      if (allPos.length === 0 || detected.length === 0) {
+        return { qtyByPos, matchHintByPos };
+      }
+      const prodPositions = allPos.filter((p) => {
+        const t = String(p && p.type || "").toLowerCase();
+        const ck = String(p && p.category_key || "").toLowerCase();
+        return t === "production" || ck === "print_3d" || (!t && !ck);
+      });
+      const candidatePositions = prodPositions.length > 0 ? prodPositions : allPos;
+
+      detected.forEach((obj) => {
+        const objName = String(obj && obj.name || "").trim();
+        const objCount = Math.max(1, Math.round(Number(obj && obj.count) || 1));
+        const objNorm = normalizeMatchStr(objName);
+        if (!objNorm) return;
+        const objTokens = objNorm.split(" ").filter((t) => t.length >= 2);
+
+        let bestPos = null;
+        let bestScore = 0;
+        candidatePositions.forEach((pos) => {
+          const posNorm = normalizeMatchStr(pos && pos.title || "");
+          if (!posNorm) return;
+          let score = 0;
+          if (posNorm === objNorm) score = 100;
+          else if (posNorm.includes(objNorm) || objNorm.includes(posNorm)) score = 70;
+          else if (objTokens.length > 0) {
+            const posTokens = posNorm.split(" ").filter((t) => t.length >= 2);
+            const overlap = objTokens.filter((t) => posTokens.some((pt) => pt.includes(t) || t.includes(pt))).length;
+            if (overlap > 0) score = Math.round((overlap / Math.max(objTokens.length, posTokens.length)) * 55);
+          }
+          if (score > bestScore) {
+            bestScore = score;
+            bestPos = pos;
+          }
+        });
+
+        // Fallback: Wenn nur 1 Fertigungsposition im Auftrag existiert, erkannte Objekte direkt vorselektieren
+        if (!bestPos && candidatePositions.length === 1) {
+          bestPos = candidatePositions[0];
+        }
+
+        if (bestPos && bestPos.id) {
+          const pid = String(bestPos.id);
+          qtyByPos[pid] = (qtyByPos[pid] || 0) + objCount;
+          matchHintByPos[pid] = matchHintByPos[pid]
+            ? `${matchHintByPos[pid]}, ${objCount}× ${objName}`
+            : `${objCount}× ${objName}`;
+        }
+      });
+
+      return { qtyByPos, matchHintByPos };
+    }
+
+    function ensureInlinePlateAllocBucket(order, plate) {
+      if (!order || !plate) return { qtyByPos: {}, matchHintByPos: {} };
+      const oid = String(order.id);
+      const pkey = String(plate.plate_key || "plate_1");
+      const editKey = `${oid}::${pkey}`;
+      if (!inlinePlateAllocState[oid]) inlinePlateAllocState[oid] = {};
+      const autoRes = computeAutoDetectedPlateAllocs(order, plate);
+      if (!inlineUserEditedAllocs.has(editKey)) {
+        inlinePlateAllocState[oid][pkey] = Object.assign({}, autoRes.qtyByPos);
+      } else if (!inlinePlateAllocState[oid][pkey]) {
+        inlinePlateAllocState[oid][pkey] = {};
+      }
+      return {
+        qtyByPos: inlinePlateAllocState[oid][pkey],
+        matchHintByPos: autoRes.matchHintByPos
+      };
+    }
+
     function renderInlinePlatePositions(order) {
       const wrap = $("inlinePlatePosRows");
       if (!wrap) return;
       wrap.innerHTML = "";
+      if (!order) {
+        const empty = document.createElement("div");
+        empty.style.fontSize = "11px";
+        empty.style.color = "var(--muted)";
+        empty.textContent = "Bitte links zuerst einen Auftrag auswählen.";
+        wrap.appendChild(empty);
+        return;
+      }
       const allPos = (order && Array.isArray(order.positions)) ? order.positions : [];
       if (allPos.length === 0) {
         const empty = document.createElement("div");
@@ -3870,85 +4315,193 @@ MONITOR_PAGE_HTML = r"""<!doctype html>
         wrap.appendChild(empty);
         return;
       }
-      allPos.forEach((p, idx) => {
-        const row = document.createElement("div");
-        row.className = "plate-pos-row";
 
-        const info = document.createElement("div");
-        info.className = "plate-pos-info";
-        const num = "Pos. " + String(idx + 1).padStart(2, "0");
-        const badge = document.createElement("span");
-        badge.className = "plate-pos-badge";
-        badge.textContent = num;
+      const chosen = getSelectedPlatesInline();
+      const platesToRender = chosen.length > 0
+        ? chosen
+        : [{ plate_key: "__default__", plate_label: "Aktuelle Platte", filename: "", detected_objects: [] }];
+      const showPlateGroupHeaders = platesToRender.length > 1 || (platesToRender[0].detected_objects && platesToRender[0].detected_objects.length > 0);
+      const oid = String(order.id);
 
-        const txt = document.createElement("span");
-        txt.className = "plate-pos-text";
-        const soll = Math.max(1, Number(p && p.quantity) || 1);
-        const ist = Math.max(0, Number(p && p.produced_quantity) || 0);
-        const metaSpan = document.createElement("span");
-        metaSpan.className = "plate-pos-meta";
-        metaSpan.textContent = ` (Soll: ${soll} Stk. · ${ist}/${soll} fertig)`;
-        txt.appendChild(document.createTextNode(p.title || "Position"));
-        txt.appendChild(metaSpan);
-        txt.title = `${num} · ${p.title || "Position"} (Soll: ${soll} Stk. · ${ist}/${soll} fertig)`;
+      platesToRender.forEach((plate) => {
+        const pkey = String(plate.plate_key || "__default__");
+        const editKey = `${oid}::${pkey}`;
+        const { qtyByPos, matchHintByPos } = ensureInlinePlateAllocBucket(order, plate);
+        const detected = Array.isArray(plate.detected_objects) ? plate.detected_objects : [];
 
-        info.appendChild(badge);
-        info.appendChild(txt);
+        const container = showPlateGroupHeaders ? document.createElement("div") : wrap;
+        if (showPlateGroupHeaders) {
+          container.className = "plate-alloc-group";
+          if (platesToRender.length > 1) {
+            const head = document.createElement("div");
+            head.className = "plate-alloc-head";
+            const ttl = document.createElement("div");
+            ttl.className = "plate-alloc-title";
+            ttl.textContent = `${plate.plate_label || "Platte"} · ${plate.filename || ""}`.replace(/\s*·\s*$/, "");
+            head.appendChild(ttl);
+            container.appendChild(head);
+          }
+          if (detected.length > 0) {
+            const detBar = document.createElement("div");
+            detBar.className = "plate-detected-bar";
+            const lblSpan = document.createElement("span");
+            lblSpan.textContent = "Erkannt im Slicer:";
+            detBar.appendChild(lblSpan);
+            detected.forEach((obj) => {
+              const chip = document.createElement("span");
+              chip.className = "plate-detected-chip";
+              chip.textContent = `${Math.max(1, Number(obj.count) || 1)}× ${obj.name}`;
+              detBar.appendChild(chip);
+            });
+            container.appendChild(detBar);
+          }
+        }
 
-        const stepper = document.createElement("div");
-        stepper.className = "qty-stepper";
+        allPos.forEach((p, idx) => {
+          const pid = String(p.id || "");
+          const initialQty = Math.max(0, Math.round(Number(qtyByPos[pid]) || 0));
 
-        const minusBtn = document.createElement("button");
-        minusBtn.type = "button";
-        minusBtn.className = "qty-step-btn";
-        minusBtn.textContent = "−";
+          const row = document.createElement("div");
+          row.className = "plate-pos-row" + (initialQty > 0 ? " active" : "");
 
-        const inp = document.createElement("input");
-        inp.type = "number";
-        inp.min = "0";
-        inp.step = "1";
-        inp.value = "0";
-        inp.dataset.posId = String(p.id || "");
-        inp.className = "inline-plate-pos-qty qty-step-inp";
+          const info = document.createElement("div");
+          info.className = "plate-pos-info";
 
-        const plusBtn = document.createElement("button");
-        plusBtn.type = "button";
-        plusBtn.className = "qty-step-btn";
-        plusBtn.textContent = "+";
+          const chk = document.createElement("input");
+          chk.type = "checkbox";
+          chk.className = "plate-pos-chk";
+          chk.checked = initialQty > 0;
 
-        minusBtn.addEventListener("click", () => {
-          const cur = Math.max(0, Math.round(Number(inp.value) || 0));
-          inp.value = String(Math.max(0, cur - 1));
-          syncInlineSendBar();
+          const num = "Pos. " + String(idx + 1).padStart(2, "0");
+          const badge = document.createElement("span");
+          badge.className = "plate-pos-badge";
+          badge.textContent = num;
+
+          const txt = document.createElement("span");
+          txt.className = "plate-pos-text";
+          const soll = Math.max(1, Number(p && p.quantity) || 1);
+          const ist = Math.max(0, Number(p && p.produced_quantity) || 0);
+          const metaSpan = document.createElement("span");
+          metaSpan.className = "plate-pos-meta";
+          metaSpan.textContent = ` (Soll: ${soll} Stk. · ${ist}/${soll} fertig)`;
+          txt.appendChild(document.createTextNode(p.title || "Position"));
+          txt.appendChild(metaSpan);
+          txt.title = `${num} · ${p.title || "Position"} (Soll: ${soll} Stk. · ${ist}/${soll} fertig)`;
+
+          info.appendChild(chk);
+          info.appendChild(badge);
+          info.appendChild(txt);
+
+          if (matchHintByPos[pid]) {
+            const mChip = document.createElement("span");
+            mChip.className = "plate-match-chip";
+            mChip.textContent = `Erkannt: ${matchHintByPos[pid]}`;
+            mChip.title = `Automatisch erkannt aus Slicer-Objekt: ${matchHintByPos[pid]}`;
+            info.appendChild(mChip);
+          }
+
+          const stepper = document.createElement("div");
+          stepper.className = "qty-stepper";
+
+          const minusBtn = document.createElement("button");
+          minusBtn.type = "button";
+          minusBtn.className = "qty-step-btn";
+          minusBtn.textContent = "−";
+
+          const inp = document.createElement("input");
+          inp.type = "number";
+          inp.min = "0";
+          inp.step = "1";
+          inp.value = String(initialQty);
+          inp.dataset.posId = pid;
+          inp.dataset.plateKey = pkey;
+          inp.className = "inline-plate-pos-qty qty-step-inp";
+
+          const plusBtn = document.createElement("button");
+          plusBtn.type = "button";
+          plusBtn.className = "qty-step-btn";
+          plusBtn.textContent = "+";
+
+          const applyQty = (nextVal) => {
+            const clean = Math.max(0, Math.round(Number(nextVal) || 0));
+            inp.value = String(clean);
+            chk.checked = clean > 0;
+            row.classList.toggle("active", clean > 0);
+            inlineUserEditedAllocs.add(editKey);
+            if (!inlinePlateAllocState[oid]) inlinePlateAllocState[oid] = {};
+            if (!inlinePlateAllocState[oid][pkey]) inlinePlateAllocState[oid][pkey] = {};
+            if (clean > 0) inlinePlateAllocState[oid][pkey][pid] = clean;
+            else delete inlinePlateAllocState[oid][pkey][pid];
+            syncInlineSendBar();
+          };
+
+          chk.addEventListener("change", () => {
+            if (chk.checked) {
+              const cur = Math.max(0, Math.round(Number(inp.value) || 0));
+              applyQty(cur > 0 ? cur : 1);
+            } else {
+              applyQty(0);
+            }
+          });
+          minusBtn.addEventListener("click", () => {
+            const cur = Math.max(0, Math.round(Number(inp.value) || 0));
+            applyQty(Math.max(0, cur - 1));
+          });
+          plusBtn.addEventListener("click", () => {
+            const cur = Math.max(0, Math.round(Number(inp.value) || 0));
+            applyQty(cur + 1);
+          });
+          inp.addEventListener("input", () => applyQty(inp.value));
+
+          stepper.appendChild(minusBtn);
+          stepper.appendChild(inp);
+          stepper.appendChild(plusBtn);
+
+          row.appendChild(info);
+          row.appendChild(stepper);
+          container.appendChild(row);
         });
-        plusBtn.addEventListener("click", () => {
-          const cur = Math.max(0, Math.round(Number(inp.value) || 0));
-          inp.value = String(cur + 1);
-          syncInlineSendBar();
-        });
-        inp.addEventListener("input", syncInlineSendBar);
 
-        stepper.appendChild(minusBtn);
-        stepper.appendChild(inp);
-        stepper.appendChild(plusBtn);
-
-        row.appendChild(info);
-        row.appendChild(stepper);
-        wrap.appendChild(row);
+        if (showPlateGroupHeaders) {
+          wrap.appendChild(container);
+        }
       });
     }
 
-    function collectInlinePlatePositionAllocations() {
+    function collectInlinePlateAllocationsMap() {
       const inputs = document.querySelectorAll("#inlinePlatePosRows .inline-plate-pos-qty");
-      const result = [];
+      const map = {};
       inputs.forEach((inp) => {
+        const pkey = String(inp.dataset.plateKey || "__default__").trim();
         const pid = String(inp.dataset.posId || "").trim();
         const qty = Math.max(0, Math.round(Number(inp.value) || 0));
         if (pid && qty > 0) {
-          result.push({ position_id: pid, quantity: qty });
+          if (!map[pkey]) map[pkey] = [];
+          map[pkey].push({ position_id: pid, quantity: qty });
         }
       });
-      return result;
+      return map;
+    }
+
+    function collectInlinePlatePositionAllocations() {
+      const map = collectInlinePlateAllocationsMap();
+      const chosen = getSelectedPlatesInline();
+      if (chosen.length === 1 && map[chosen[0].plate_key]) {
+        return map[chosen[0].plate_key];
+      }
+      const firstKey = Object.keys(map)[0];
+      return firstKey ? map[firstKey] : [];
+    }
+
+    function collectInlineTotalAllocatedParts() {
+      const map = collectInlinePlateAllocationsMap();
+      let total = 0;
+      Object.values(map).forEach((arr) => {
+        (arr || []).forEach((a) => {
+          total += Math.max(0, Number(a.quantity) || 0);
+        });
+      });
+      return total;
     }
 
     function syncInlineTargetHint() {
@@ -3960,8 +4513,13 @@ MONITOR_PAGE_HTML = r"""<!doctype html>
 
       const posWrap = $("inlinePosFieldWrap");
       const platePosWrap = $("inlinePlatePosWrap");
-      if (posWrap) posWrap.classList.toggle("hidden", isPlatesMode);
-      if (platePosWrap) platePosWrap.classList.toggle("hidden", !isPlatesMode);
+      if (posWrap) posWrap.classList.add("hidden");
+      if (platePosWrap) platePosWrap.classList.remove("hidden");
+      if ($("inlinePlatePosHeading")) {
+        $("inlinePlatePosHeading").textContent = isPlatesMode
+          ? "Teile auf dieser Fertigungsplatte (Quell-Positionen & Stückzahl)"
+          : "Position(en) & Stückzahl auf diesem Einzel-Slice";
+      }
 
       if (!hint) return;
       if (isPrefixOverride) {
@@ -4058,6 +4616,8 @@ MONITOR_PAGE_HTML = r"""<!doctype html>
           $("hdrClearManualProjBtn").classList.toggle("hidden", proj.mode !== "manual");
         }
       }
+      const curOrder = (state.orders || []).find((o) => o.id === selectedOrderId) || null;
+      renderInlinePlatePositions(curOrder);
       syncInlineSendBar();
     }
 
@@ -4182,12 +4742,17 @@ MONITOR_PAGE_HTML = r"""<!doctype html>
         }
         syncInlineSendBar();
 
+        const inlineAllocMap = collectInlinePlateAllocationsMap();
+        const inlineAllocs = collectInlinePlatePositionAllocations();
+        const derivedSinglePosId = inlineAllocs.length > 0 ? String(inlineAllocs[0].position_id || "") : "";
+
         orca.postMessage({
           type: "upload_bundle",
           order_id: selectedOrderId,
           upload_target: chosenUploadTarget,
-          position_id: isProdPlateSend ? "" : ($("inlinePosSelect") ? ($("inlinePosSelect").value || "") : ""),
-          position_allocations: isProdPlateSend ? collectInlinePlatePositionAllocations() : [],
+          position_id: derivedSinglePosId,
+          position_allocations: inlineAllocs,
+          plate_allocations_map: inlineAllocMap,
           folder_id: isProdPlateSend ? "" : folderId,
           new_folder_name: isProdPlateSend ? "" : newFolderName,
           replace_file_id: replaceFileId,
@@ -5438,13 +6003,13 @@ GCODE_ASSIGN_WINDOW_HTML = """<!doctype html>
       <div id="targetOverrideHint" class="profile-confirm hidden" style="margin-top:6px;"></div>
     </div>
 
-    <div id="popupPlatePosWrap" class="hidden">
-      <label>Teile auf dieser Platte (Quell-Positionen)</label>
-      <div id="popupPlatePosRows" style="display:flex;flex-direction:column;gap:6px;margin-top:4px;max-height:170px;overflow-y:auto;padding:8px;border-radius:10px;background:#0f172a;border:1px solid #334155;"></div>
+    <div id="popupPlatePosWrap">
+      <label id="popupPlatePosHeading">Position(en) &amp; Stückzahl auf dieser Platte</label>
+      <div id="popupPlatePosRows" style="display:flex;flex-direction:column;gap:6px;margin-top:4px;max-height:210px;overflow-y:auto;padding:8px;border-radius:10px;background:#0f172a;border:1px solid #334155;"></div>
     </div>
 
     <div class="grid-2">
-      <div id="popupPosFieldWrap">
+      <div id="popupPosFieldWrap" class="hidden">
         <label for="posSelect">Position im Auftrag</label>
         <select id="posSelect"></select>
       </div>
@@ -5661,6 +6226,8 @@ GCODE_ASSIGN_WINDOW_HTML = """<!doctype html>
       row.appendChild(right);
       platesRows.appendChild(row);
     });
+    const curPopupOrder = allOrders.find((o) => o.id === selectedOrderId) || null;
+    if (curPopupOrder) renderPopupPlatePositions(curPopupOrder);
     syncMultiPlateUi();
   }
 
@@ -5797,6 +6364,48 @@ GCODE_ASSIGN_WINDOW_HTML = """<!doctype html>
     syncPopupTargetHint();
   }
 
+  function popupNormStr(raw) {
+    return String(raw || "")
+      .toLowerCase()
+      .replace(/\\.(stl|3mf|obj|gcode|gco|bgcode|step|stp)$/gi, "")
+      .replace(/[^a-z0-9äöüß]+/gi, " ")
+      .trim();
+  }
+
+  function computePopupAutoAllocs(order, plate) {
+    const allPos = (order && Array.isArray(order.positions)) ? order.positions : [];
+    const detected = (plate && Array.isArray(plate.detected_objects)) ? plate.detected_objects : [];
+    const qtyByPos = {};
+    if (allPos.length === 0 || detected.length === 0) return qtyByPos;
+    const prodPositions = allPos.filter((p) => {
+      const t = String(p && p.type || "").toLowerCase();
+      const ck = String(p && p.category_key || "").toLowerCase();
+      return t === "production" || ck === "print_3d" || (!t && !ck);
+    });
+    const candidates = prodPositions.length > 0 ? prodPositions : allPos;
+    detected.forEach((obj) => {
+      const objNorm = popupNormStr(obj && obj.name);
+      const cnt = Math.max(1, Math.round(Number(obj && obj.count) || 1));
+      if (!objNorm) return;
+      let best = null;
+      let bestScore = 0;
+      candidates.forEach((pos) => {
+        const posNorm = popupNormStr(pos && pos.title);
+        if (!posNorm) return;
+        let sc = 0;
+        if (posNorm === objNorm) sc = 100;
+        else if (posNorm.includes(objNorm) || objNorm.includes(posNorm)) sc = 70;
+        if (sc > bestScore) { bestScore = sc; best = pos; }
+      });
+      if (!best && candidates.length === 1) best = candidates[0];
+      if (best && best.id) {
+        const pid = String(best.id);
+        qtyByPos[pid] = (qtyByPos[pid] || 0) + cnt;
+      }
+    });
+    return qtyByPos;
+  }
+
   function renderPopupPlatePositions(order) {
     const wrap = document.getElementById("popupPlatePosRows");
     if (!wrap) return;
@@ -5810,69 +6419,132 @@ GCODE_ASSIGN_WINDOW_HTML = """<!doctype html>
       wrap.appendChild(empty);
       return;
     }
-    allPos.forEach((p, idx) => {
-      const row = document.createElement("div");
-      row.style.display = "flex";
-      row.style.alignItems = "center";
-      row.style.justifyContent = "space-between";
-      row.style.gap = "8px";
-      row.style.padding = "4px 6px";
-      row.style.borderRadius = "8px";
-      row.style.background = "#1e293b";
+    const chosen = capturedPlates.length > 0 ? getSelectedPlates() : [];
+    const platesToRender = chosen.length > 0
+      ? chosen
+      : [{ plate_key: "__default__", plate_label: "Aktuelle Platte", filename: "", detected_objects: [] }];
 
-      const lbl = document.createElement("span");
-      lbl.style.fontSize = "12px";
-      lbl.style.color = "#e2e8f0";
-      lbl.style.overflow = "hidden";
-      lbl.style.textOverflow = "ellipsis";
-      lbl.style.whiteSpace = "nowrap";
-      const num = "Pos. " + String(idx + 1).padStart(2, "0");
-      const qtyHint = p && p.quantity ? ` (Soll: ${Number(p.quantity)})` : "";
-      lbl.textContent = `${num} · ${p.title || "Position"}${qtyHint}`;
-      lbl.title = lbl.textContent;
+    platesToRender.forEach((plate) => {
+      const pkey = String(plate.plate_key || "__default__");
+      const autoQty = computePopupAutoAllocs(order, plate);
+      const detected = Array.isArray(plate.detected_objects) ? plate.detected_objects : [];
 
-      const right = document.createElement("div");
-      right.style.display = "flex";
-      right.style.alignItems = "center";
-      right.style.gap = "6px";
-      right.style.flexShrink = "0";
+      if (platesToRender.length > 1) {
+        const hdr = document.createElement("div");
+        hdr.style.fontSize = "11px";
+        hdr.style.fontWeight = "800";
+        hdr.style.color = "#cbd5e1";
+        hdr.style.marginTop = "4px";
+        hdr.textContent = `${plate.plate_label || "Platte"} · ${plate.filename || ""}`.replace(/\\s*·\\s*$/, "");
+        wrap.appendChild(hdr);
+      }
+      if (detected.length > 0) {
+        const det = document.createElement("div");
+        det.style.fontSize = "10.5px";
+        det.style.color = "#93c5fd";
+        det.style.padding = "3px 6px";
+        det.style.borderRadius = "6px";
+        det.style.background = "rgba(37,99,235,0.14)";
+        det.textContent = "Erkannt: " + detected.map((d) => `${Math.max(1, Number(d.count) || 1)}× ${d.name}`).join(" · ");
+        wrap.appendChild(det);
+      }
 
-      const qtyLbl = document.createElement("span");
-      qtyLbl.style.fontSize = "11px";
-      qtyLbl.style.color = "#94a3b8";
-      qtyLbl.textContent = "Anzahl Teile:";
+      allPos.forEach((p, idx) => {
+        const pid = String(p.id || "");
+        const initQty = Math.max(0, Math.round(Number(autoQty[pid]) || 0));
 
-      const inp = document.createElement("input");
-      inp.type = "number";
-      inp.min = "0";
-      inp.step = "1";
-      inp.value = "0";
-      inp.dataset.posId = String(p.id || "");
-      inp.className = "popup-plate-pos-qty";
-      inp.style.width = "64px";
-      inp.style.padding = "4px 6px";
-      inp.style.textAlign = "center";
-      inp.style.fontWeight = "700";
+        const row = document.createElement("div");
+        row.style.display = "flex";
+        row.style.alignItems = "center";
+        row.style.justifyContent = "space-between";
+        row.style.gap = "8px";
+        row.style.padding = "4px 6px";
+        row.style.borderRadius = "8px";
+        row.style.background = initQty > 0 ? "rgba(37,99,235,0.18)" : "#1e293b";
 
-      right.appendChild(qtyLbl);
-      right.appendChild(inp);
-      row.appendChild(lbl);
-      row.appendChild(right);
-      wrap.appendChild(row);
+        const left = document.createElement("div");
+        left.style.display = "flex";
+        left.style.alignItems = "center";
+        left.style.gap = "6px";
+        left.style.minWidth = "0";
+        left.style.flex = "1";
+
+        const chk = document.createElement("input");
+        chk.type = "checkbox";
+        chk.checked = initQty > 0;
+
+        const lbl = document.createElement("span");
+        lbl.style.fontSize = "12px";
+        lbl.style.color = "#e2e8f0";
+        lbl.style.overflow = "hidden";
+        lbl.style.textOverflow = "ellipsis";
+        lbl.style.whiteSpace = "nowrap";
+        const num = "Pos. " + String(idx + 1).padStart(2, "0");
+        const qtyHint = p && p.quantity ? ` (Soll: ${Number(p.quantity)})` : "";
+        lbl.textContent = `${num} · ${p.title || "Position"}${qtyHint}`;
+        lbl.title = lbl.textContent;
+
+        left.appendChild(chk);
+        left.appendChild(lbl);
+
+        const right = document.createElement("div");
+        right.style.display = "flex";
+        right.style.alignItems = "center";
+        right.style.gap = "4px";
+        right.style.flexShrink = "0";
+
+        const inp = document.createElement("input");
+        inp.type = "number";
+        inp.min = "0";
+        inp.step = "1";
+        inp.value = String(initQty);
+        inp.dataset.posId = pid;
+        inp.dataset.plateKey = pkey;
+        inp.className = "popup-plate-pos-qty";
+        inp.style.width = "56px";
+        inp.style.padding = "3px 5px";
+        inp.style.textAlign = "center";
+        inp.style.fontWeight = "700";
+
+        const syncRow = () => {
+          const v = Math.max(0, Math.round(Number(inp.value) || 0));
+          inp.value = String(v);
+          chk.checked = v > 0;
+          row.style.background = v > 0 ? "rgba(37,99,235,0.18)" : "#1e293b";
+        };
+        chk.addEventListener("change", () => {
+          inp.value = chk.checked ? String(Math.max(1, Number(inp.value) || 1)) : "0";
+          syncRow();
+        });
+        inp.addEventListener("input", syncRow);
+
+        right.appendChild(inp);
+        row.appendChild(left);
+        row.appendChild(right);
+        wrap.appendChild(row);
+      });
     });
   }
 
-  function collectPopupPlatePositionAllocations() {
+  function collectPopupPlateAllocationsMap() {
     const inputs = document.querySelectorAll("#popupPlatePosRows .popup-plate-pos-qty");
-    const result = [];
+    const map = {};
     inputs.forEach((inp) => {
+      const pkey = String(inp.dataset.plateKey || "__default__").trim();
       const pid = String(inp.dataset.posId || "").trim();
       const qty = Math.max(0, Math.round(Number(inp.value) || 0));
       if (pid && qty > 0) {
-        result.push({ position_id: pid, quantity: qty });
+        if (!map[pkey]) map[pkey] = [];
+        map[pkey].push({ position_id: pid, quantity: qty });
       }
     });
-    return result;
+    return map;
+  }
+
+  function collectPopupPlatePositionAllocations() {
+    const map = collectPopupPlateAllocationsMap();
+    const firstKey = Object.keys(map)[0];
+    return firstKey ? map[firstKey] : [];
   }
 
   function syncPopupTargetHint() {
@@ -5883,8 +6555,14 @@ GCODE_ASSIGN_WINDOW_HTML = """<!doctype html>
 
     const posWrap = document.getElementById("popupPosFieldWrap");
     const platePosWrap = document.getElementById("popupPlatePosWrap");
-    if (posWrap) posWrap.classList.toggle("hidden", isPlatesMode);
-    if (platePosWrap) platePosWrap.classList.toggle("hidden", !isPlatesMode);
+    if (posWrap) posWrap.classList.add("hidden");
+    if (platePosWrap) platePosWrap.classList.remove("hidden");
+    const heading = document.getElementById("popupPlatePosHeading");
+    if (heading) {
+      heading.textContent = isPlatesMode
+        ? "Teile auf dieser Fertigungsplatte (Quell-Positionen & Stückzahl)"
+        : "Position(en) & Stückzahl auf diesem Einzel-Slice";
+    }
 
     if (!targetOverrideHint) return;
     if (isPrefixOverride) {
@@ -6022,12 +6700,17 @@ GCODE_ASSIGN_WINDOW_HTML = """<!doctype html>
       syncMultiPlateUi();
       return;
     }
+    const popupAllocMap = collectPopupPlateAllocationsMap();
+    const popupAllocs = collectPopupPlatePositionAllocations();
+    const derivedPopupPosId = popupAllocs.length > 0 ? String(popupAllocs[0].position_id || "") : "";
+
     orca.postMessage({
       type: "upload_bundle",
       order_id: selectedOrderId,
       upload_target: chosenUploadTarget,
-      position_id: isPopupProdPlateSend ? "" : (posSelect.value || ""),
-      position_allocations: isPopupProdPlateSend ? collectPopupPlatePositionAllocations() : [],
+      position_id: derivedPopupPosId,
+      position_allocations: popupAllocs,
+      plate_allocations_map: popupAllocMap,
       folder_id: isPopupProdPlateSend ? "" : folderId,
       new_folder_name: isPopupProdPlateSend ? "" : newFolderName,
       replace_file_id: isPopupProdPlateSend || chosenPlates.length > 1 ? "" : replaceFileId,
@@ -7441,14 +8124,26 @@ class ForgeBasePage(orca.pages.PagesPluginCapabilityBase):
             pass
 
     def _serialize_plate_summary(self, item: dict) -> dict:
+        p_idx = int(item.get("plate_index") or 1)
+        detected_objs = list(item.get("detected_objects") or [])
+        if not detected_objs:
+            proj_info = _get_active_project_plates_info()
+            proj_plates = proj_info.get("plates") if isinstance(proj_info.get("plates"), dict) else {}
+            pm = proj_plates.get(p_idx)
+            if isinstance(pm, dict) and pm.get("objects"):
+                detected_objs = list(pm.get("objects") or [])
+            elif item.get("bytes"):
+                detected_objs = _extract_gcode_object_instances(item["bytes"])
         return {
             "plate_key": str(item.get("plate_key") or "plate_1"),
-            "plate_index": int(item.get("plate_index") or 1),
+            "plate_index": p_idx,
             "plate_name": str(item.get("plate_name") or ""),
-            "plate_label": str(item.get("plate_label") or f"Platte {item.get('plate_index') or 1}"),
+            "plate_label": str(item.get("plate_label") or f"Platte {p_idx}"),
+            "is_manual": bool(item.get("is_manual")),
             "filename": str(item.get("filename") or "druckjob.gcode"),
             "size": int(item.get("size") or 0),
             "meta": dict(item.get("meta") or {}),
+            "detected_objects": detected_objs,
             "captured_at": str(item.get("captured_at") or ""),
             "sent_to": str(item.get("sent_to") or ""),
         }
@@ -7461,7 +8156,11 @@ class ForgeBasePage(orca.pages.PagesPluginCapabilityBase):
             return self._serialize_plate_summary(target)
 
     def _get_captured_plates_summary(self) -> list[dict]:
+        proj_info = _get_active_project_plates_info()
+        proj_plate_count = proj_info.get("plate_count")
         with _CAPTURED_GCODE_LOCK:
+            if proj_plate_count is not None and proj_plate_count >= 1:
+                _reconcile_auto_plates_locked("", proj_plate_count)
             if _CAPTURED_PLATES:
                 return [self._serialize_plate_summary(p) for p in _CAPTURED_PLATES]
             if _CAPTURED_GCODE:
@@ -7887,6 +8586,7 @@ class ForgeBasePage(orca.pages.PagesPluginCapabilityBase):
         note: str = "",
         upload_target: str = "",
         position_allocations: list | None = None,
+        plate_allocations_map: dict | None = None,
     ):
         tmp_dir = str(staged.get("tmp_dir") or "")
         staged_plates = list(staged.get("plates") or [])
@@ -7938,9 +8638,24 @@ class ForgeBasePage(orca.pages.PagesPluginCapabilityBase):
                     upload_files.append(("project_file", project_name or "projekt.3mf", proj_bytes))
                     sent_project = True
 
+                sp_key = str(sp.get("plate_key") or "").strip()
+                sp_allocs = None
+                if isinstance(plate_allocations_map, dict) and sp_key and sp_key in plate_allocations_map:
+                    sp_allocs = plate_allocations_map.get(sp_key)
+                elif isinstance(plate_allocations_map, dict) and "__default__" in plate_allocations_map and len(staged_plates) == 1:
+                    sp_allocs = plate_allocations_map.get("__default__")
+                elif position_allocations:
+                    sp_allocs = position_allocations
+
+                effective_sp_pos_id = (
+                    str(sp_allocs[0].get("position_id") or "").strip()
+                    if isinstance(sp_allocs, list) and sp_allocs and isinstance(sp_allocs[0], dict)
+                    else position_id
+                )
+
                 fields = {}
-                if position_id:
-                    fields["position_id"] = position_id
+                if effective_sp_pos_id:
+                    fields["position_id"] = effective_sp_pos_id
                 if idx == 0 and new_folder_name:
                     fields["new_folder_name"] = new_folder_name
                 elif resolved_folder_id:
@@ -7958,8 +8673,8 @@ class ForgeBasePage(orca.pages.PagesPluginCapabilityBase):
                     fields["replace_file_id"] = replace_file_id
                 if upload_target:
                     fields["upload_target"] = upload_target
-                if position_allocations:
-                    fields["position_allocations"] = json.dumps(position_allocations, ensure_ascii=False)
+                if sp_allocs:
+                    fields["position_allocations"] = json.dumps(sp_allocs, ensure_ascii=False)
                 if note:
                     fields["note"] = (
                         f"{sp.get('plate_label')}: {note}"
@@ -8282,6 +8997,25 @@ class ForgeBasePage(orca.pages.PagesPluginCapabilityBase):
                 and str(a.get("position_id") or "").strip()
                 and int(a.get("quantity") or 0) > 0
             ]
+            raw_alloc_map = data.get("plate_allocations_map")
+            plate_allocations_map: dict[str, list[dict]] = {}
+            if isinstance(raw_alloc_map, dict):
+                for pk, arr in raw_alloc_map.items():
+                    clean_pk = str(pk or "").strip()
+                    if not clean_pk or not isinstance(arr, list):
+                        continue
+                    cleaned_arr = [
+                        {
+                            "position_id": str(a.get("position_id") or "").strip(),
+                            "quantity": max(0, int(a.get("quantity") or 0)),
+                        }
+                        for a in arr
+                        if isinstance(a, dict)
+                        and str(a.get("position_id") or "").strip()
+                        and int(a.get("quantity") or 0) > 0
+                    ]
+                    if cleaned_arr:
+                        plate_allocations_map[clean_pk] = cleaned_arr
             custom_filename = str(data.get("filename") or "").strip()
             note = str(data.get("note") or data.get("notes") or "").strip()
             include_project = bool(data.get("include_project", True))
@@ -8332,6 +9066,7 @@ class ForgeBasePage(orca.pages.PagesPluginCapabilityBase):
                     note,
                     upload_target,
                     position_allocations,
+                    plate_allocations_map,
                 ),
                 daemon=True,
             ).start()
