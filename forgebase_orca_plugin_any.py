@@ -3291,76 +3291,101 @@ MONITOR_PAGE_HTML = r"""<!doctype html>
       box-shadow: 0 2px 10px rgba(37, 99, 235, 0.32);
     }
     .plate-pos-list {
-      display: flex; flex-direction: column; gap: 8px; margin-top: 5px;
-      max-height: 265px; overflow-y: auto; padding: 8px; border-radius: 10px;
-      background: var(--surface-3); border: 1px solid var(--border);
+      display: flex; flex-direction: column; gap: 10px; margin-top: 6px;
+      max-height: 224px; overflow-y: auto; overflow-x: hidden; padding: 12px;
+      border-radius: 12px; background: rgba(15, 23, 42, 0.45);
+      border: 1px solid rgba(71, 85, 105, 0.65);
     }
     .plate-alloc-group {
-      display: flex; flex-direction: column; gap: 6px;
-      padding: 8px; border-radius: 9px; background: rgba(15, 23, 42, 0.55);
-      border: 1px solid rgba(148, 163, 184, 0.14);
+      display: flex; flex-direction: column; gap: 8px;
+      min-width: 0;
+    }
+    .plate-alloc-group + .plate-alloc-group {
+      padding-top: 10px; border-top: 1px solid rgba(148, 163, 184, 0.14);
     }
     .plate-alloc-head {
       display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between; gap: 6px;
-      padding-bottom: 5px; border-bottom: 1px solid rgba(148, 163, 184, 0.12);
     }
     .plate-alloc-title {
       font-size: 11px; font-weight: 800; color: #f1f5f9; font-family: ui-monospace, Consolas, monospace;
       overflow: hidden; text-overflow: ellipsis; white-space: nowrap; max-width: 100%;
     }
     .plate-detected-bar {
-      display: flex; flex-wrap: wrap; align-items: center; gap: 5px;
-      padding: 5px 7px; border-radius: 7px;
-      background: rgba(37, 99, 235, 0.12); border: 1px solid rgba(59, 130, 246, 0.28);
-      font-size: 10.5px; color: #bfdbfe;
+      display: flex; flex-wrap: wrap; align-items: center; gap: 6px;
+      font-size: 11px; color: #94a3b8;
     }
     .plate-detected-chip {
-      display: inline-flex; align-items: center; gap: 3px;
-      padding: 1px 6px; border-radius: 999px; font-weight: 700; font-size: 10px;
-      background: rgba(59, 130, 246, 0.22); color: #dbeafe;
+      display: inline-flex; align-items: center;
+      padding: 2px 8px; border-radius: 6px; font-weight: 600; font-size: 11px;
+      background: rgba(59, 130, 246, 0.16); color: #93c5fd;
     }
     .plate-match-chip {
       display: inline-flex; align-items: center; gap: 3px;
-      padding: 1px 6px; border-radius: 999px; font-size: 10px; font-weight: 700;
+      padding: 1px 7px; border-radius: 999px; font-size: 10.5px; font-weight: 700;
       background: rgba(16, 185, 129, 0.16); border: 1px solid rgba(52, 211, 153, 0.35);
       color: #6ee7b7; flex-shrink: 0;
     }
     .plate-pos-row {
-      display: flex; align-items: center; justify-content: space-between; gap: 8px;
-      padding: 6px 8px; border-radius: 8px; background: rgba(24, 34, 53, 0.8);
-      border: 1px solid transparent; transition: border-color .12s ease, background .12s ease;
+      display: flex; align-items: center; justify-content: space-between; gap: 12px;
+      padding: 10px 12px; border-radius: 9px;
+      background: rgba(30, 41, 59, 0.45);
+      border: 1px solid rgba(71, 85, 105, 0.55);
+      transition: border-color .14s ease, background .14s ease;
+      min-width: 0;
     }
     .plate-pos-row.active {
-      border-color: rgba(59, 130, 246, 0.42); background: rgba(37, 99, 235, 0.14);
+      border-color: rgba(59, 130, 246, 0.65); background: rgba(37, 99, 235, 0.12);
     }
-    .plate-pos-chk {
-      accent-color: #2563eb; cursor: pointer; margin: 0; flex-shrink: 0;
+    .plate-pos-toggle {
+      display: flex; align-items: center; gap: 10px; min-width: 0; flex: 1; cursor: pointer;
+    }
+    .plate-pos-chk,
+    .send-field input[type="checkbox"].plate-pos-chk {
+      width: 16px !important; min-width: 16px !important; max-width: 16px !important;
+      height: 16px !important; min-height: 16px !important;
+      padding: 0 !important; margin: 0 !important;
+      flex: 0 0 16px !important;
+      accent-color: #2563eb; cursor: pointer;
     }
     .plate-pos-info {
-      display: flex; align-items: center; gap: 7px; min-width: 0; flex: 1;
-    }
-    .plate-pos-badge {
-      padding: 2px 6px; border-radius: 6px; font-family: ui-monospace, Consolas, monospace;
-      font-size: 10.5px; font-weight: 800; background: rgba(59, 130, 246, 0.16);
-      border: 1px solid rgba(59, 130, 246, 0.35); color: #93c5fd; flex-shrink: 0;
+      display: flex; flex-direction: column; gap: 3px; min-width: 0; flex: 1;
     }
     .plate-pos-text {
-      font-size: 12px; color: #e2e8f0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap;
+      font-size: 13px; font-weight: 600; color: #f1f5f9; line-height: 1.25;
+      overflow: hidden; text-overflow: ellipsis; white-space: nowrap;
     }
-    .plate-pos-meta { font-size: 11px; color: var(--muted); font-weight: 500; }
+    .plate-pos-subrow {
+      display: flex; flex-wrap: wrap; align-items: center; gap: 6px;
+      min-width: 0;
+    }
+    .plate-pos-meta { font-size: 11px; color: #94a3b8; font-weight: 500; }
+    .single-slice-hint {
+      margin-top: 6px; font-size: 11px; color: #94a3b8;
+      display: flex; align-items: center; gap: 6px; flex-wrap: wrap;
+    }
+    .single-slice-hint strong { color: #cbd5e1; font-weight: 600; }
+    .single-slice-desc {
+      font-size: 11px; color: #94a3b8; margin-bottom: 6px;
+    }
     .qty-stepper {
-      display: inline-flex; align-items: center; gap: 3px; flex-shrink: 0;
+      display: inline-flex; align-items: center; gap: 6px; flex-shrink: 0;
     }
     .qty-step-btn {
-      width: 26px; height: 26px; border-radius: 7px; border: 1px solid var(--border);
+      width: 28px; height: 28px; border-radius: 7px; border: 1px solid var(--border);
       background: var(--surface-2); color: #e2e8f0; font-size: 14px; font-weight: 700;
       cursor: pointer; display: inline-flex; align-items: center; justify-content: center;
+      padding: 0; flex-shrink: 0;
     }
     .qty-step-btn:hover { border-color: #60a5fa; color: #fff; }
-    .qty-step-inp {
-      width: 48px !important; padding: 4px 4px !important; text-align: center;
-      font-weight: 700; font-family: ui-monospace, Consolas, monospace;
+    .qty-step-inp,
+    .send-field input.qty-step-inp {
+      width: 44px !important; min-width: 44px !important; max-width: 44px !important;
+      height: 28px !important; padding: 2px 4px !important; text-align: center;
+      font-weight: 700; font-size: 13px; font-family: ui-monospace, Consolas, monospace;
+      border-radius: 7px; border: 1px solid var(--border);
+      background: var(--surface-2); color: var(--text); outline: none;
     }
+    .qty-step-inp:focus { border-color: var(--blue); }
     .adv-toggle-btn {
       display: flex; align-items: center; justify-content: space-between; width: 100%;
       padding: 9px 13px; border-radius: 10px; border: 1px solid var(--border);
@@ -3386,28 +3411,42 @@ MONITOR_PAGE_HTML = r"""<!doctype html>
       display: inline-flex; align-items: center; gap: 6px;
       font-size: 11.5px; font-weight: 600; color: #cbd5e1; margin-bottom: 7px;
     }
-    .send-field input, .send-field select {
+    .send-field input:not([type="checkbox"]):not(.qty-step-inp), .send-field select {
       width: 100%; min-width: 0; height: 38px; padding: 8px 12px; border-radius: 9px;
       border: 1px solid var(--border); background: var(--surface-2); color: var(--text); font-size: 12px; outline: none;
     }
-    .send-field input:focus, .send-field select:focus { border-color: var(--blue); }
+    .send-field input:not([type="checkbox"]):not(.qty-step-inp):focus, .send-field select:focus { border-color: var(--blue); }
     .send-field input:disabled { opacity: 0.55; }
     .send-bottom-dock {
       margin-top: auto; display: flex; flex-direction: column; gap: 10px; padding-top: 14px;
       border-top: 1px solid rgba(148, 163, 184, 0.14);
     }
     .send-footer {
-      display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between; gap: 10px;
+      display: flex; flex-wrap: nowrap; align-items: center; justify-content: space-between; gap: 12px;
+      min-width: 0;
     }
     .send-target-info {
       font-size: 12px; color: var(--muted);
-      display: inline-flex; align-items: center; gap: 6px;
+      display: flex; align-items: flex-start; gap: 6px;
+      min-width: 0; flex: 1;
     }
-    .send-target-info strong { color: #f8fafc; }
+    .send-target-lines {
+      display: flex; flex-direction: column; gap: 1px; min-width: 0; flex: 1;
+    }
+    .send-target-main {
+      overflow: hidden; text-overflow: ellipsis; white-space: nowrap;
+      font-size: 12px; color: var(--muted);
+    }
+    .send-target-main strong { color: #f8fafc; font-weight: 600; }
+    .send-target-sub {
+      font-size: 11px; color: #94a3b8;
+      overflow: hidden; text-overflow: ellipsis; white-space: nowrap;
+    }
     .send-primary-btn {
       padding: 9px 18px; border-radius: 10px; border: 1px solid #3b82f6;
       background: #2563eb; color: #fff; font-size: 12.5px; font-weight: 700; cursor: pointer;
       display: inline-flex; align-items: center; gap: 6px; transition: background .14s;
+      flex-shrink: 0; white-space: nowrap;
     }
     .send-primary-btn:hover:not(:disabled) { background: #1d4ed8; }
     .send-primary-btn:disabled { opacity: 0.45; cursor: not-allowed; }
@@ -3643,16 +3682,24 @@ MONITOR_PAGE_HTML = r"""<!doctype html>
 
               <div id="inlineTargetOverrideHint" class="banner hidden"></div>
 
-              <!-- Positions- & Stückzahl-Zuordnung pro Platte im Fokus (Einzel-Slices & Fertigungsplatten) -->
-              <div id="inlinePosFieldWrap" class="send-field hidden">
+              <!-- Ziel: Einzel-Slices -> sauberes Dropdown (1-Einheit-Kalkulation) -->
+              <div id="inlinePosFieldWrap" class="send-field">
+                <label for="inlinePosSelect">
+                  <svg class="ico ico-muted" viewBox="0 0 24 24"><path d="M14 2H6a2 2 0 0 0-2 2v16a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2V8z"/><polyline points="14 2 14 8 20 8"/><line x1="16" y1="13" x2="8" y2="13"/><line x1="16" y1="17" x2="8" y2="17"/></svg>
+                  <span>Position im Auftrag</span>
+                </label>
+                <div class="single-slice-desc">Einzel-Slices erfassen immer exakt 1 Einheit für die Kalkulation.</div>
                 <select id="inlinePosSelect"></select>
+                <div id="inlineSingleSliceDetectedHint" class="single-slice-hint hidden"></div>
               </div>
 
-              <div id="inlinePlatePosWrap" class="send-field">
+              <!-- Ziel: Fertigungsplatten -> Mehrfach-Auswahl & Mengen-Stepper -->
+              <div id="inlinePlatePosWrap" class="send-field hidden">
                 <label>
                   <svg class="ico ico-muted" viewBox="0 0 24 24"><polygon points="12 2 2 7 12 12 22 7 12 2"/><polyline points="2 17 12 22 22 17"/><polyline points="2 12 12 17 22 12"/></svg>
-                  <span id="inlinePlatePosHeading">Position(en) &amp; Stückzahl auf dieser Platte</span>
+                  <span id="inlinePlatePosHeading">Positionen &amp; Stückzahl auf dieser Platte</span>
                 </label>
+                <div class="single-slice-desc">Wähle alle Positionen und die jeweilige Stückzahl auf dieser Druckplatte.</div>
                 <div id="inlinePlatePosRows" class="plate-pos-list"></div>
               </div>
 
@@ -4116,18 +4163,39 @@ MONITOR_PAGE_HTML = r"""<!doctype html>
       const targetInfo = $("inlineTargetInfo");
       if (targetInfo) {
         if (!state.logged_in) {
-          targetInfo.innerHTML = `${svgIco("warn", "ico-sm")}<span>Bitte zuerst unter Konfiguration bei ForgeBase anmelden.</span>`;
+          targetInfo.innerHTML = `${svgIco("warn", "ico-sm")}<div class="send-target-lines"><div class="send-target-main">Bitte zuerst unter Konfiguration bei ForgeBase anmelden.</div></div>`;
         } else if (!order) {
-          targetInfo.innerHTML = `${svgIco("warn", "ico-sm")}<span>Klicke links einen Auftrag an, um ihn auszuwählen.</span>`;
+          targetInfo.innerHTML = `${svgIco("warn", "ico-sm")}<div class="send-target-lines"><div class="send-target-main">Klicke links einen Auftrag an, um ihn auszuwählen.</div></div>`;
         } else if (chosen.length === 0) {
-          targetInfo.innerHTML = `${svgIco("warn", "ico-sm")}<span>Bitte zuerst in Orca slicen oder links + G-Code wählen.</span>`;
+          targetInfo.innerHTML = `${svgIco("warn", "ico-sm")}<div class="send-target-lines"><div class="send-target-main">Bitte zuerst in Orca slicen oder links + G-Code wählen.</div></div>`;
         } else {
           const plateTxt = chosen.length > 1 ? `${chosen.length} Platten` : (single.filename || "1 Platte");
-          const totalParts = collectInlineTotalAllocatedParts();
-          const partsTxt = totalParts > 0
-            ? ` · ${totalParts} ${totalParts === 1 ? "Teil" : "Teile"} zugeordnet`
-            : "";
-          targetInfo.innerHTML = `${svgIco("checkCircle", "ico-sm")}<span>Bereit: <strong>${plateTxt}</strong>${partsTxt}</span>`;
+          const fn = $("inlineFilenameInput") ? String($("inlineFilenameInput").value || "").trim().toLowerCase() : "";
+          const isPlatesMode = targetVal === "production_plates" || fn.startsWith("platte_") || fn.startsWith("end_");
+          let subLine = "";
+          if (isPlatesMode) {
+            const allocMap = collectInlinePlateAllocationsMap();
+            let totalParts = 0;
+            const posIdSet = new Set();
+            Object.values(allocMap).forEach((arr) => {
+              (arr || []).forEach((a) => {
+                totalParts += Math.max(0, Number(a.quantity) || 0);
+                if (a.position_id) posIdSet.add(String(a.position_id));
+              });
+            });
+            if (totalParts > 0) {
+              const posTxt = posIdSet.size > 0
+                ? ` (${posIdSet.size} ${posIdSet.size === 1 ? "Position" : "Positionen"})`
+                : "";
+              subLine = `${totalParts} ${totalParts === 1 ? "Teil" : "Teile"}${posTxt} zugeordnet`;
+            }
+          } else {
+            const posSelEl = $("inlinePosSelect");
+            if (posSelEl && posSelEl.value) {
+              subLine = "1 Einheit · Position ausgewählt";
+            }
+          }
+          targetInfo.innerHTML = `${svgIco("checkCircle", "ico-sm")}<div class="send-target-lines"><div class="send-target-main">Bereit: <strong>${plateTxt}</strong></div>${subLine ? `<div class="send-target-sub">${subLine}</div>` : ""}</div>`;
         }
       }
 
@@ -4161,25 +4229,23 @@ MONITOR_PAGE_HTML = r"""<!doctype html>
       const posSel = $("inlinePosSelect");
       if (posSel) {
         posSel.innerHTML = "";
-        const printers = (order && Array.isArray(order.planned_printers)) ? order.planned_printers : [];
         const optNone = document.createElement("option");
         optNone.value = "";
-        optNone.textContent = printers.length > 0
-          ? `— Ohne bestimmte Position (Geplant: ${printers.join(", ")}) —`
-          : "— Ohne bestimmte Position —";
+        optNone.textContent = "— Ohne bestimmte Position —";
         posSel.appendChild(optNone);
         if (order && Array.isArray(order.positions)) {
           order.positions.forEach((p, idx) => {
             const opt = document.createElement("option");
             opt.value = String(p.id || "");
             const num = "Pos. " + String(idx + 1).padStart(2, "0");
-            const dev = String((p && p.device_name) || (order && order.device_name) || "").trim();
-            opt.textContent = `${num} · ${p.title || "Position"}${dev ? ` · ${dev}` : ""}`;
+            const posTitle = String((p && p.title) || "").trim() || "3D-Druck";
+            opt.textContent = `${num} · ${posTitle}`;
             posSel.appendChild(opt);
           });
         }
         posSel.value = "";
       }
+      syncInlineSingleSliceDetectedHint(order, true);
 
       const fldSel = $("inlineFolderSelect");
       if (fldSel) {
@@ -4294,6 +4360,40 @@ MONITOR_PAGE_HTML = r"""<!doctype html>
       };
     }
 
+    function syncInlineSingleSliceDetectedHint(order, allowAutoSelect) {
+      const hintEl = $("inlineSingleSliceDetectedHint");
+      const posSel = $("inlinePosSelect");
+      const chosen = getSelectedPlatesInline();
+      const firstPlate = chosen.length > 0 ? chosen[0] : null;
+      const detected = (firstPlate && Array.isArray(firstPlate.detected_objects)) ? firstPlate.detected_objects : [];
+      const firstObjName = detected.length > 0 ? String(detected[0].name || "").trim() : "";
+
+      if (hintEl) {
+        if (firstObjName) {
+          hintEl.innerHTML = "";
+          const lbl = document.createElement("span");
+          lbl.textContent = `Erkannt im Slicer: `;
+          const strong = document.createElement("strong");
+          strong.textContent = firstObjName;
+          hintEl.appendChild(lbl);
+          hintEl.appendChild(strong);
+          hintEl.classList.remove("hidden");
+        } else {
+          hintEl.textContent = "";
+          hintEl.classList.add("hidden");
+        }
+      }
+
+      if (allowAutoSelect && posSel && order && !posSel.value && firstPlate && detected.length > 0) {
+        const autoRes = computeAutoDetectedPlateAllocs(order, firstPlate);
+        const matchedIds = Object.keys(autoRes.qtyByPos || {});
+        if (matchedIds.length > 0) {
+          const hasOpt = Array.from(posSel.options).some((o) => o.value === matchedIds[0]);
+          if (hasOpt) posSel.value = matchedIds[0];
+        }
+      }
+    }
+
     function renderInlinePlatePositions(order) {
       const wrap = $("inlinePlatePosRows");
       if (!wrap) return;
@@ -4320,85 +4420,92 @@ MONITOR_PAGE_HTML = r"""<!doctype html>
       const platesToRender = chosen.length > 0
         ? chosen
         : [{ plate_key: "__default__", plate_label: "Aktuelle Platte", filename: "", detected_objects: [] }];
-      const showPlateGroupHeaders = platesToRender.length > 1 || (platesToRender[0].detected_objects && platesToRender[0].detected_objects.length > 0);
       const oid = String(order.id);
 
       platesToRender.forEach((plate) => {
         const pkey = String(plate.plate_key || "__default__");
         const editKey = `${oid}::${pkey}`;
         const { qtyByPos, matchHintByPos } = ensureInlinePlateAllocBucket(order, plate);
+        const autoRes = computeAutoDetectedPlateAllocs(order, plate);
         const detected = Array.isArray(plate.detected_objects) ? plate.detected_objects : [];
 
-        const container = showPlateGroupHeaders ? document.createElement("div") : wrap;
-        if (showPlateGroupHeaders) {
-          container.className = "plate-alloc-group";
-          if (platesToRender.length > 1) {
-            const head = document.createElement("div");
-            head.className = "plate-alloc-head";
-            const ttl = document.createElement("div");
-            ttl.className = "plate-alloc-title";
-            ttl.textContent = `${plate.plate_label || "Platte"} · ${plate.filename || ""}`.replace(/\s*·\s*$/, "");
-            head.appendChild(ttl);
-            container.appendChild(head);
-          }
-          if (detected.length > 0) {
-            const detBar = document.createElement("div");
-            detBar.className = "plate-detected-bar";
-            const lblSpan = document.createElement("span");
-            lblSpan.textContent = "Erkannt im Slicer:";
-            detBar.appendChild(lblSpan);
-            detected.forEach((obj) => {
-              const chip = document.createElement("span");
-              chip.className = "plate-detected-chip";
-              chip.textContent = `${Math.max(1, Number(obj.count) || 1)}× ${obj.name}`;
-              detBar.appendChild(chip);
-            });
-            container.appendChild(detBar);
-          }
+        const container = document.createElement("div");
+        container.className = "plate-alloc-group";
+
+        if (platesToRender.length > 1) {
+          const head = document.createElement("div");
+          head.className = "plate-alloc-head";
+          const ttl = document.createElement("div");
+          ttl.className = "plate-alloc-title";
+          ttl.textContent = `${plate.plate_label || "Platte"} · ${plate.filename || ""}`.replace(/\s*·\s*$/, "");
+          head.appendChild(ttl);
+          container.appendChild(head);
+        }
+
+        if (detected.length > 0) {
+          const detBar = document.createElement("div");
+          detBar.className = "plate-detected-bar";
+          const lblSpan = document.createElement("span");
+          lblSpan.textContent = "Erkannt im Slicer:";
+          detBar.appendChild(lblSpan);
+          detected.forEach((obj) => {
+            const chip = document.createElement("span");
+            chip.className = "plate-detected-chip";
+            chip.textContent = `${Math.max(1, Number(obj.count) || 1)}× ${obj.name}`;
+            detBar.appendChild(chip);
+          });
+          container.appendChild(detBar);
         }
 
         allPos.forEach((p, idx) => {
           const pid = String(p.id || "");
           const initialQty = Math.max(0, Math.round(Number(qtyByPos[pid]) || 0));
+          const detectedQty = Math.max(0, Math.round(Number(autoRes.qtyByPos[pid]) || 0));
 
           const row = document.createElement("div");
           row.className = "plate-pos-row" + (initialQty > 0 ? " active" : "");
 
-          const info = document.createElement("div");
-          info.className = "plate-pos-info";
+          const toggleArea = document.createElement("div");
+          toggleArea.className = "plate-pos-toggle";
 
           const chk = document.createElement("input");
           chk.type = "checkbox";
           chk.className = "plate-pos-chk";
           chk.checked = initialQty > 0;
 
-          const num = "Pos. " + String(idx + 1).padStart(2, "0");
-          const badge = document.createElement("span");
-          badge.className = "plate-pos-badge";
-          badge.textContent = num;
+          const info = document.createElement("div");
+          info.className = "plate-pos-info";
 
-          const txt = document.createElement("span");
-          txt.className = "plate-pos-text";
+          const num = "Pos. " + String(idx + 1).padStart(2, "0");
+          const posTitle = String((p && p.title) || "").trim() || "3D-Druck";
           const soll = Math.max(1, Number(p && p.quantity) || 1);
-          const ist = Math.max(0, Number(p && p.produced_quantity) || 0);
+
+          const txt = document.createElement("div");
+          txt.className = "plate-pos-text";
+          txt.textContent = `${num} · ${posTitle}`;
+          txt.title = `${num} · ${posTitle}`;
+
+          const subRow = document.createElement("div");
+          subRow.className = "plate-pos-subrow";
+
           const metaSpan = document.createElement("span");
           metaSpan.className = "plate-pos-meta";
-          metaSpan.textContent = ` (Soll: ${soll} Stk. · ${ist}/${soll} fertig)`;
-          txt.appendChild(document.createTextNode(p.title || "Position"));
-          txt.appendChild(metaSpan);
-          txt.title = `${num} · ${p.title || "Position"} (Soll: ${soll} Stk. · ${ist}/${soll} fertig)`;
+          metaSpan.textContent = `Bestellt: ${soll} Stk.`;
+          subRow.appendChild(metaSpan);
 
-          info.appendChild(chk);
-          info.appendChild(badge);
-          info.appendChild(txt);
-
-          if (matchHintByPos[pid]) {
+          if (matchHintByPos[pid] && detectedQty > 0) {
             const mChip = document.createElement("span");
             mChip.className = "plate-match-chip";
-            mChip.textContent = `Erkannt: ${matchHintByPos[pid]}`;
+            mChip.textContent = `✓ ${detectedQty}× erkannt`;
             mChip.title = `Automatisch erkannt aus Slicer-Objekt: ${matchHintByPos[pid]}`;
-            info.appendChild(mChip);
+            subRow.appendChild(mChip);
           }
+
+          info.appendChild(txt);
+          info.appendChild(subRow);
+
+          toggleArea.appendChild(chk);
+          toggleArea.appendChild(info);
 
           const stepper = document.createElement("div");
           stepper.className = "qty-stepper";
@@ -4438,16 +4545,28 @@ MONITOR_PAGE_HTML = r"""<!doctype html>
           chk.addEventListener("change", () => {
             if (chk.checked) {
               const cur = Math.max(0, Math.round(Number(inp.value) || 0));
-              applyQty(cur > 0 ? cur : 1);
+              applyQty(cur > 0 ? cur : (detectedQty > 0 ? detectedQty : 1));
             } else {
               applyQty(0);
             }
           });
-          minusBtn.addEventListener("click", () => {
+          toggleArea.addEventListener("click", (ev) => {
+            if (ev.target === chk) return;
+            chk.checked = !chk.checked;
+            if (chk.checked) {
+              const cur = Math.max(0, Math.round(Number(inp.value) || 0));
+              applyQty(cur > 0 ? cur : (detectedQty > 0 ? detectedQty : 1));
+            } else {
+              applyQty(0);
+            }
+          });
+          minusBtn.addEventListener("click", (ev) => {
+            ev.stopPropagation();
             const cur = Math.max(0, Math.round(Number(inp.value) || 0));
             applyQty(Math.max(0, cur - 1));
           });
-          plusBtn.addEventListener("click", () => {
+          plusBtn.addEventListener("click", (ev) => {
+            ev.stopPropagation();
             const cur = Math.max(0, Math.round(Number(inp.value) || 0));
             applyQty(cur + 1);
           });
@@ -4457,14 +4576,12 @@ MONITOR_PAGE_HTML = r"""<!doctype html>
           stepper.appendChild(inp);
           stepper.appendChild(plusBtn);
 
-          row.appendChild(info);
+          row.appendChild(toggleArea);
           row.appendChild(stepper);
           container.appendChild(row);
         });
 
-        if (showPlateGroupHeaders) {
-          wrap.appendChild(container);
-        }
+        wrap.appendChild(container);
       });
     }
 
@@ -4513,12 +4630,11 @@ MONITOR_PAGE_HTML = r"""<!doctype html>
 
       const posWrap = $("inlinePosFieldWrap");
       const platePosWrap = $("inlinePlatePosWrap");
-      if (posWrap) posWrap.classList.add("hidden");
-      if (platePosWrap) platePosWrap.classList.remove("hidden");
-      if ($("inlinePlatePosHeading")) {
-        $("inlinePlatePosHeading").textContent = isPlatesMode
-          ? "Teile auf dieser Fertigungsplatte (Quell-Positionen & Stückzahl)"
-          : "Position(en) & Stückzahl auf diesem Einzel-Slice";
+      if (posWrap) posWrap.classList.toggle("hidden", isPlatesMode);
+      if (platePosWrap) platePosWrap.classList.toggle("hidden", !isPlatesMode);
+      const curOrder = (state.orders || []).find((o) => o.id === selectedOrderId) || null;
+      if (!isPlatesMode) {
+        syncInlineSingleSliceDetectedHint(curOrder, false);
       }
 
       if (!hint) return;
@@ -4618,6 +4734,7 @@ MONITOR_PAGE_HTML = r"""<!doctype html>
       }
       const curOrder = (state.orders || []).find((o) => o.id === selectedOrderId) || null;
       renderInlinePlatePositions(curOrder);
+      syncInlineSingleSliceDetectedHint(curOrder, true);
       syncInlineSendBar();
     }
 
@@ -4670,6 +4787,7 @@ MONITOR_PAGE_HTML = r"""<!doctype html>
       });
     }
 
+    if ($("inlinePosSelect")) $("inlinePosSelect").addEventListener("change", syncInlineSendBar);
     if ($("inlineFolderSelect")) $("inlineFolderSelect").addEventListener("change", () => { syncInlineFolderUi(); syncInlineAdvIndicator(); });
     if ($("inlineReplaceSelect")) $("inlineReplaceSelect").addEventListener("change", syncInlineAdvIndicator);
     if ($("inlineNoteInput")) $("inlineNoteInput").addEventListener("input", syncInlineAdvIndicator);
@@ -4742,9 +4860,12 @@ MONITOR_PAGE_HTML = r"""<!doctype html>
         }
         syncInlineSendBar();
 
-        const inlineAllocMap = collectInlinePlateAllocationsMap();
-        const inlineAllocs = collectInlinePlatePositionAllocations();
-        const derivedSinglePosId = inlineAllocs.length > 0 ? String(inlineAllocs[0].position_id || "") : "";
+        const inlineAllocMap = isProdPlateSend ? collectInlinePlateAllocationsMap() : {};
+        const inlineAllocs = isProdPlateSend ? collectInlinePlatePositionAllocations() : [];
+        const singlePosVal = $("inlinePosSelect") ? ($("inlinePosSelect").value || "") : "";
+        const derivedSinglePosId = isProdPlateSend
+          ? (inlineAllocs.length > 0 ? String(inlineAllocs[0].position_id || "") : "")
+          : singlePosVal;
 
         orca.postMessage({
           type: "upload_bundle",
@@ -6555,13 +6676,11 @@ GCODE_ASSIGN_WINDOW_HTML = """<!doctype html>
 
     const posWrap = document.getElementById("popupPosFieldWrap");
     const platePosWrap = document.getElementById("popupPlatePosWrap");
-    if (posWrap) posWrap.classList.add("hidden");
-    if (platePosWrap) platePosWrap.classList.remove("hidden");
+    if (posWrap) posWrap.classList.toggle("hidden", isPlatesMode);
+    if (platePosWrap) platePosWrap.classList.toggle("hidden", !isPlatesMode);
     const heading = document.getElementById("popupPlatePosHeading");
     if (heading) {
-      heading.textContent = isPlatesMode
-        ? "Teile auf dieser Fertigungsplatte (Quell-Positionen & Stückzahl)"
-        : "Position(en) & Stückzahl auf diesem Einzel-Slice";
+      heading.textContent = "Positionen & Stückzahl auf dieser Platte";
     }
 
     if (!targetOverrideHint) return;
